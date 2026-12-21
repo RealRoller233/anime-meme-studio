@@ -1,10 +1,3 @@
----
-
-### 4. `.github/workflows/ci.yml`（强烈推荐，适配你的 `main` PR 保护）
-
-这个脚本**目前不会因为没有代码而报错**：在 `pyproject.toml` 和 `tests/` 创建前会自动跳过测试并显示绿勾；一旦 `agy` 在 Phase 2 创建了 `pyproject.toml` 和 `tests/`，每次提 PR 都会自动在 **Ubuntu / Windows / macOS** 三台云端机器上验证 FFmpeg 和 `pytest`！
-
-```yaml
 name: Cross-Platform CI
 
 on:
