@@ -25,3 +25,5 @@
 sudo pacman -S --needed git python uv ffmpeg bubblewrap
 uv venv .venv --python 3.12
 source .venv/bin/activate
+```
+
