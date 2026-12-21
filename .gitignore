@@ -1,0 +1,39 @@
+# Python & 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# 密钥与环境变量（绝对禁止提交！）
+.env
+.env.*
+*.pem
+*.key
+
+# 本地模型权重、视频样片与导出结果
+models/
+output/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.onnx
+*.safetensors
+*.pt
+*.pth
+
+# 本地数据库与缓存
+*.db
+*.sqlite3
+.cache/
+
+# IDE 与系统垃圾文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
