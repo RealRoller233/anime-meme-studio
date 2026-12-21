@@ -1,0 +1,69 @@
+---
+
+### 4. `.github/workflows/ci.yml`（强烈推荐，适配你的 `main` PR 保护）
+
+这个脚本**目前不会因为没有代码而报错**：在 `pyproject.toml` 和 `tests/` 创建前会自动跳过测试并显示绿勾；一旦 `agy` 在 Phase 2 创建了 `pyproject.toml` 和 `tests/`，每次提 PR 都会自动在 **Ubuntu / Windows / macOS** 三台云端机器上验证 FFmpeg 和 `pytest`！
+
+```yaml
+name: Cross-Platform CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: ["ai/**", "feat/**", "fix/**"]
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check project readiness
+        id: check
+        shell: bash
+        run: |
+          if [ -f "pyproject.toml" ] && [ -d "tests" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No pyproject.toml or tests/ yet; skipping test run."
+          fi
+
+      - name: Install FFmpeg (Linux)
+        if: steps.check.outputs.ready == 'true' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install FFmpeg (macOS)
+        if: steps.check.outputs.ready == 'true' && runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install FFmpeg (Windows)
+        if: steps.check.outputs.ready == 'true' && runner.os == 'Windows'
+        shell: bash
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Install uv and run tests
+        if: steps.check.outputs.ready == 'true'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev]" 2>/dev/null || uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
+          if [ -f ".venv/bin/pytest" ]; then
+            .venv/bin/pytest -v
+          else
+            .venv/Scripts/pytest.exe -v
+          fi
