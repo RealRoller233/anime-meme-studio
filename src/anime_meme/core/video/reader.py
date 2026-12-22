@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -358,3 +358,162 @@ def _stream_frames(
         raise
     except (_AV_BASE_ERROR, OSError, ValueError) as exc:
         raise VideoReadError(f"流式解码视频失败 ({path}): {exc}") from exc
+
+
+def iter_frames_at_timestamps(
+    video_path: str | Path,
+    timestamps_sec: Sequence[float],
+    *,
+    seek_threshold_sec: float = 3.0,
+) -> Iterator[DecodedFrame]:
+    """按升序时间戳流式回取原分辨率帧（用于低清初筛后的高清按需导出）。
+
+    仅打开一次视频容器：目标点间隔较远时自动使用 ``seek`` 跳转加速，
+    间隔较近时顺序推进解码，全程仅缓存至多两帧，避免高分辨率内存暴涨。
+
+    Args:
+        video_path: 本地视频文件路径。
+        timestamps_sec: 需要回取的时间戳列表（秒，将自动按升序处理）。
+        seek_threshold_sec: 相邻目标点间隔超过该阈值（秒）时尝试关键帧跳转。
+
+    Returns:
+        Iterator[DecodedFrame]: 与升序时间戳一一对应的原分辨率 ``DecodedFrame``。
+
+    Raises:
+        ConfigError: 时间戳列表或跳转阈值参数非法时抛出。
+        VideoReadError: 视频无法打开或解码失败时抛出。
+    """
+    path = _validate_video_path(video_path)
+    threshold = _validate_finite_float(
+        seek_threshold_sec, "seek_threshold_sec", min_val=0.0, inclusive_min=False
+    )
+
+    if isinstance(timestamps_sec, (str, bytes)):
+        raise ConfigError("timestamps_sec 必须为时间戳数值序列，不能为字符串")
+
+    parsed_targets = sorted(
+        _validate_finite_float(ts, "timestamps_sec", min_val=0.0)
+        for ts in timestamps_sec
+    )
+    return _stream_frames_at_timestamps(
+        path=path,
+        sorted_targets=parsed_targets,
+        seek_threshold_sec=threshold,
+    )
+
+
+def _stream_frames_at_timestamps(
+    *,
+    path: Path,
+    sorted_targets: list[float],
+    seek_threshold_sec: float,
+) -> Iterator[DecodedFrame]:
+    """内部原画质按时间戳流式回取生成器。"""
+    if not sorted_targets:
+        return
+
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                raise VideoReadError(f"文件不包含任何视频流: {path}")
+
+            stream = container.streams.video[0]
+            codec_ctx = getattr(stream, "cctx", stream.codec_context)
+            codec_ctx.thread_type = "AUTO"
+            fps = _extract_stream_fps(stream)
+            half_frame = (0.5 / fps) if fps > 0.0 else 0.04
+
+            target_idx = 0
+            total_targets = len(sorted_targets)
+            last_decoded_ts: float | None = None
+            prev_decoded: DecodedFrame | None = None
+            sequential_idx = 0
+
+            def _to_decoded(frame: av.VideoFrame, ts: float, seq: int) -> DecodedFrame:
+                rgb = frame.to_ndarray(format="rgb24")
+                f_idx = int(round(ts * fps)) if fps > 0.0 else seq
+                return DecodedFrame(
+                    frame_index=f_idx,
+                    timestamp_sec=ts,
+                    width=int(rgb.shape[1]),
+                    height=int(rgb.shape[0]),
+                    rgb=rgb,
+                )
+
+            while target_idx < total_targets:
+                next_target = sorted_targets[target_idx]
+                should_seek = (
+                    last_decoded_ts is None and next_target > seek_threshold_sec
+                ) or (
+                    last_decoded_ts is not None
+                    and (next_target - last_decoded_ts) > seek_threshold_sec
+                )
+
+                if should_seek:
+                    seek_sec = max(0.0, next_target - 0.5)
+                    try:
+                        container.seek(
+                            int(seek_sec * av.time_base),
+                            backward=True,
+                            any_frame=False,
+                        )
+                        prev_decoded = None
+                    except _AV_BASE_ERROR as exc:
+                        logger.warning(
+                            "回取原画质帧时跳转到 %.2fs 失败，继续顺序扫描: %s",
+                            seek_sec,
+                            exc,
+                        )
+
+                hit_end_of_stream = True
+                for raw_frame in container.decode(stream):
+                    if raw_frame.time is not None:
+                        ts = float(raw_frame.time)
+                    elif fps > 0.0:
+                        ts = sequential_idx / fps
+                    else:
+                        ts = 0.0
+
+                    last_decoded_ts = ts
+                    sequential_idx += 1
+
+                    # 若尚未接近当前目标，跳过昂贵的 rgb24 像素转换以节省 CPU
+                    if ts < sorted_targets[target_idx] - max(half_frame * 3.0, 0.15):
+                        continue
+
+                    curr_decoded = _to_decoded(raw_frame, ts, sequential_idx - 1)
+
+                    while target_idx < total_targets:
+                        cur_target = sorted_targets[target_idx]
+                        if ts + half_frame < cur_target:
+                            break
+                        # 在前一帧与当前帧之间选择时间戳更接近目标的一帧
+                        if prev_decoded is not None and abs(
+                            prev_decoded.timestamp_sec - cur_target
+                        ) <= abs(curr_decoded.timestamp_sec - cur_target):
+                            yield prev_decoded
+                        else:
+                            yield curr_decoded
+                        target_idx += 1
+
+                    prev_decoded = curr_decoded
+
+                    if target_idx >= total_targets:
+                        hit_end_of_stream = False
+                        break
+
+                    # 若下一目标点非常远，跳出内层 decode 循环触发下一次 seek
+                    if (sorted_targets[target_idx] - ts) > seek_threshold_sec:
+                        hit_end_of_stream = False
+                        break
+
+                if hit_end_of_stream:
+                    # 若最后一个目标因微小浮点误差略超过流末尾，用末帧兜底
+                    while target_idx < total_targets and prev_decoded is not None:
+                        yield prev_decoded
+                        target_idx += 1
+                    break
+    except VideoReadError:
+        raise
+    except (_AV_BASE_ERROR, OSError, ValueError) as exc:
+        raise VideoReadError(f"按时间戳回取原画质帧失败 ({path}): {exc}") from exc

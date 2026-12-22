@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：Phase 2（MVP 基础闭环 / CLI）进行中 — 已完成粗去重与静态图编码导出模块（分支 `ai/phase2-dedup-encoding`）
+- **当前阶段**：**Phase 2（零 AI MVP 基础闭环 / CLI）收官完成**（分支 `ai/phase2-mvp-cli`）→ 待合并并确认后启动 **Phase 3**
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #5 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #6 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -13,19 +13,22 @@
 - [x] Phase 2 核心基础设施层（PR #3 已合并）：实现 `exceptions.py`、`logging_setup.py`、`config.py`（`SelectionProfile` + `MediaExportProfile` + `AppConfig`）与 `configs/default_config.yaml`，固化 4 项核心产品约束与 `core/` 禁止导入 `PySide6` 守卫测试，38 项单元测试全部通过
 - [x] Phase 2 视频流式读取与镜头切分（PR #4 已合并）：实现 `src/anime_meme/core/video/`（`VideoMetadata`、`DecodedFrame`、`SceneSegment`、`probe_video`、`iter_video_frames`、`detect_scenes`），使用 PyAV 动态合成测试视频完成自动化验证，全量 47 项单元测试 0 警告通过
 - [x] Phase 2 便宜质检与混合自适应抽帧（PR #5 已合并）：实现 `src/anime_meme/core/vision/`（`QualityConfig`、`FrameQualityMetrics`、`SamplingConfig`、`SampledFrame`、`evaluate_frame_quality`、`compute_frame_motion`、`iter_adaptive_frames`），支持黑屏/白屏/纯色/模糊剔除（保护动漫平涂平静帧）、静止镜头低频保底与剧烈运动峰值补采，全量 54 项单元测试 0 警告通过
-- [x] Phase 2 粗去重与静态图编码导出：实现 `src/anime_meme/core/dedup/`（SHA-256 + 基于 `cv2.dct` 的 64 位 pHash 粗去重器 `CoarseDeduplicator`）与 `src/anime_meme/core/encoding/`（基于 `Pillow>=11.2` 的静态图导出 `save_static_image`，默认 PNG 含 `PngInfo` 元数据，支持 JPEG/WebP/AVIF 与 LANCZOS 等比例缩小），全量 61 项单元测试 0 警告通过
+- [x] Phase 2 粗去重与静态图编码导出（PR #6 已合并）：实现 `src/anime_meme/core/dedup/`（SHA-256 + 基于 `cv2.dct` 的 64 位 pHash 粗去重器 `CoarseDeduplicator`）与 `src/anime_meme/core/encoding/`（基于 `Pillow>=11.2` 的静态图导出 `save_static_image`，默认 PNG 含 `PngInfo` 元数据，支持 JPEG/WebP/AVIF 与 LANCZOS 等比例缩小），全量 61 项单元测试 0 警告通过
+- [x] Phase 2 端到端零 AI MVP 流水线与命令行入口：新增原画质按时间戳流式回取 `iter_frames_at_timestamps()`、端到端编排 `src/anime_meme/core/pipeline/`（`run_mvp_pipeline` + `manifest.json`）与 CLI（`src/anime_meme/cli.py` + `anime-meme` 命令注册），通过端到端集成测试，全量 64 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
 - **视频解码与镜头切分方案**：选用 `PyAV`（`av>=13.0`）流式生成器逐帧解码 + `PySceneDetect`（`scenedetect>=0.6.4`，显式指定 `backend="pyav"`，`AdaptiveDetector` 默认）。实测 `scenedetect 0.7.4` 已直接依赖 `opencv-python`，为避免同一虚拟环境中 `opencv-python` 与 `opencv-python-headless` 互相覆写 `cv2`，`pyproject.toml` 暂不重复声明 `opencv-python-headless`（后续引入 `PySide6` 或在无图形库 CI 环境如遇冲突再通过依赖覆写统一替换）。
 - **低清质检与自适应抽帧方案**：零新增依赖，复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差（跨分辨率一致、对动漫平涂保守防误杀），采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存，联动 `AnalysisPreset`（`fast`/`balanced`/`accurate`）。
 - **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash（免去引入 `imagehash` 连带拉取 `scipy`/`PyWavelets` 的大包负担），配合 `hashlib.sha256` 构成两级轻量低内存粗去重；静态图编码引入 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
+- **MVP 端到端回取与 CLI 方案**：采用「320px 低清流式初筛+去重 → 原画质按升序时间戳流式回取导出」两阶段架构，兼顾低内存高速度与原片高清画质；CLI 采用标准库 `argparse`，零新增依赖。
 
 ## 开发环境与待确认项
 - [x] 主力操作系统与显卡型号：Arch Linux x86_64（KDE Plasma 6 Wayland，1.25x 缩放）、Intel Core i9-13900HX、NVIDIA GeForce RTX 4060 Laptop GPU（独显）+ Intel UHD（核显）、32 GB 内存（后续 ONNX Runtime 优先支持 CUDA 并在无独显环境平滑回退 CPU）
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一步任务（Phase 2 收官任务）
-1. 实现零 AI MVP 端到端流水线编排（`src/anime_meme/core/pipeline/`）与最小命令行入口（`src/anime_meme/cli.py`，含 `[project.scripts]` CLI 命令注册），完整串联「视频读取 → 镜头切分 → 便宜质检与自适应抽帧 → 粗去重 → 静态图导出 + JSON 清单」。
-2. 补齐端到端集成测试（`tests/integration/test_mvp_pipeline.py`），完成 Phase 2 完整闭环。
+## 下一阶段候选任务（Phase 3，待用户确认优先级）
+1. **动图 GIF 编码与三层动态裁剪闭环**（响应用户关切）：实现基于 FFmpeg 两遍调色板（`palettegen` / `paletteuse`）+ 文件大小预算自动降级的 GIF/Animated WebP/APNG 编码器，落地「`MotionEnvelope` → `CropRegion` → `OutputCanvas`」三层动态裁剪（运动完整优先 + 严格比例补边）与基于运动热区的动作片段自动截取，接入 CLI 支持导出 GIF。
+2. **软字幕解析与字幕双维度筛选基础**（`pysubs2` + PyAV 字幕轨，三模式软排序）。
+3. **本地 SQLite 素材元数据管理**（支持秒级重新裁剪与重新编码）。

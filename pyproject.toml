@@ -21,6 +21,9 @@ dev = [
     "pytest>=8.0",
 ]
 
+[project.scripts]
+anime-meme = "anime_meme.cli:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

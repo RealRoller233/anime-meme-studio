@@ -38,12 +38,18 @@ from anime_meme.core.exceptions import (
     VideoReadError,
 )
 from anime_meme.core.logging_setup import get_logger, parse_log_level, setup_logging
+from anime_meme.core.pipeline import (
+    ExportedCandidate,
+    MvpPipelineReport,
+    run_mvp_pipeline,
+)
 from anime_meme.core.video import (
     DecodedFrame,
     SceneDetectorMode,
     SceneSegment,
     VideoMetadata,
     detect_scenes,
+    iter_frames_at_timestamps,
     iter_video_frames,
     probe_video,
 )
@@ -75,6 +81,7 @@ __all__ = [
     "EXPRESSION_PRESET_VALUES",
     "EnvironmentInfo",
     "ExportError",
+    "ExportedCandidate",
     "ExportedImage",
     "ExpressionPreset",
     "FrameQualityMetrics",
@@ -82,6 +89,7 @@ __all__ = [
     "ImageFingerprint",
     "ImageFormat",
     "MediaExportProfile",
+    "MvpPipelineReport",
     "PHASH_BITS",
     "PaddingFillMode",
     "QualityConfig",
@@ -106,11 +114,13 @@ __all__ = [
     "evaluate_frame_quality",
     "get_logger",
     "iter_adaptive_frames",
+    "iter_frames_at_timestamps",
     "iter_video_frames",
     "parse_log_level",
     "phash_distance",
     "phash_similarity",
     "probe_video",
+    "run_mvp_pipeline",
     "save_static_image",
     "setup_logging",
     "to_eval_gray",
