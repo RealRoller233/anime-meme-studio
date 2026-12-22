@@ -25,6 +25,15 @@ from anime_meme.core.exceptions import (
     VideoReadError,
 )
 from anime_meme.core.logging_setup import get_logger, parse_log_level, setup_logging
+from anime_meme.core.video import (
+    DecodedFrame,
+    SceneDetectorMode,
+    SceneSegment,
+    VideoMetadata,
+    detect_scenes,
+    iter_video_frames,
+    probe_video,
+)
 
 __all__ = [
     "AnalysisPreset",
@@ -32,6 +41,7 @@ __all__ = [
     "AnimeMemeError",
     "AppConfig",
     "ConfigError",
+    "DecodedFrame",
     "DependencyError",
     "DevicePreference",
     "EXPRESSION_PRESET_VALUES",
@@ -42,13 +52,19 @@ __all__ = [
     "ImageFormat",
     "MediaExportProfile",
     "PaddingFillMode",
+    "SceneDetectorMode",
+    "SceneSegment",
     "SelectionProfile",
     "SubjectCategory",
     "SubtitleError",
     "SubtitleMode",
+    "VideoMetadata",
     "VideoReadError",
     "check_environment",
+    "detect_scenes",
     "get_logger",
+    "iter_video_frames",
     "parse_log_level",
+    "probe_video",
     "setup_logging",
 ]

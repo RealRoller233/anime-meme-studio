@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "PyYAML>=6.0",
+    "av>=13.0",
+    "numpy>=1.26",
+    "scenedetect>=0.6.4",
 ]
 
 [project.optional-dependencies]
