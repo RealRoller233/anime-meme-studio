@@ -32,6 +32,7 @@ from anime_meme.core.vision.models import (
 )
 from anime_meme.core.vision.quality import (
     compute_frame_motion,
+    compute_local_motion,
     evaluate_frame_quality,
     to_eval_gray,
 )
@@ -150,7 +151,8 @@ def _stream_adaptive_frames(
     active_scene_index: int | None = None
     prev_gray: np.ndarray | None = None
     last_sampled_ts: float | None = None
-    scene_has_sample = False
+    scene_sample_count = 0
+    pending_settle_sample: SampledFrame | None = None
 
     scanned_count = 0
     rejected_count = 0
@@ -171,10 +173,16 @@ def _stream_adaptive_frames(
         current_scene = resolved_scenes[scene_ptr]
 
         if active_scene_index != current_scene.scene_index:
+            # 若上一镜头在稳定窗口内就结束（或后半段全被质检拦截），兜底产出暂存首帧
+            if pending_settle_sample is not None and scene_sample_count == 0:
+                sampled_count += 1
+                yield pending_settle_sample
+
             active_scene_index = current_scene.scene_index
             prev_gray = None
             last_sampled_ts = None
-            scene_has_sample = False
+            scene_sample_count = 0
+            pending_settle_sample = None
 
         eval_gray = to_eval_gray(frame.rgb, eval_width=config.quality.eval_width)
         quality = evaluate_frame_quality(
@@ -184,32 +192,75 @@ def _stream_adaptive_frames(
             rejected_count += 1
             continue
 
-        motion_score = (
+        global_motion = (
             compute_frame_motion(prev_gray, eval_gray)
             if prev_gray is not None
             else 0.0
         )
+        local_motion = (
+            compute_local_motion(
+                prev_gray, eval_gray, top_ratio=config.local_motion_top_ratio
+            )
+            if prev_gray is not None
+            else 0.0
+        )
+        effective_motion = max(global_motion, local_motion)
         prev_gray = eval_gray
 
         reason: SampleReason | None = None
-        if not scene_has_sample:
+        if scene_sample_count == 0:
+            # 长镜头跳过刚切入极短的不稳定过渡期，优先取稳定后的清晰代表帧
+            in_settle_window = (
+                config.scene_settle_sec > 0.0
+                and current_scene.duration_sec >= max(config.scene_settle_sec * 2.4, 0.6)
+                and (frame.timestamp_sec - current_scene.start_sec)
+                < config.scene_settle_sec - 1e-6
+            )
+            if in_settle_window:
+                if (
+                    pending_settle_sample is None
+                    or quality.sharpness > pending_settle_sample.quality.sharpness
+                ):
+                    pending_settle_sample = SampledFrame(
+                        scene_index=current_scene.scene_index,
+                        frame_index=frame.frame_index,
+                        timestamp_sec=frame.timestamp_sec,
+                        width=frame.width,
+                        height=frame.height,
+                        reason=SampleReason.SCENE_START,
+                        quality=quality,
+                        motion_score=effective_motion,
+                        rgb=frame.rgb if keep_rgb else None,
+                    )
+                continue
             reason = SampleReason.SCENE_START
+            pending_settle_sample = None
         else:
             assert last_sampled_ts is not None
             elapsed = frame.timestamp_sec - last_sampled_ts
-            if (
-                motion_score >= config.motion_threshold
-                and elapsed >= config.burst_min_interval_sec - 1e-6
-            ):
+            motion_triggered = (
+                global_motion >= config.motion_threshold
+                or local_motion >= config.local_motion_threshold
+            )
+            if motion_triggered and elapsed >= config.burst_min_interval_sec - 1e-6:
                 reason = SampleReason.MOTION_PEAK
             elif elapsed >= config.static_interval_sec - 1e-6:
+                reason = SampleReason.STATIC_INTERVAL
+            elif (
+                scene_sample_count == 1
+                and current_scene.duration_sec >= 0.8
+                and (frame.timestamp_sec - current_scene.start_sec)
+                >= current_scene.duration_sec * 0.55 - 1e-6
+                and elapsed >= max(config.burst_min_interval_sec, 0.45) - 1e-6
+            ):
+                # 短中镜头若进入后半段仍仅有 1 帧，保底补采避免漏掉后半段转正画面
                 reason = SampleReason.STATIC_INTERVAL
 
         if reason is None:
             continue
 
         last_sampled_ts = frame.timestamp_sec
-        scene_has_sample = True
+        scene_sample_count += 1
         sampled_count += 1
 
         yield SampledFrame(
@@ -220,9 +271,13 @@ def _stream_adaptive_frames(
             height=frame.height,
             reason=reason,
             quality=quality,
-            motion_score=motion_score,
+            motion_score=effective_motion,
             rgb=frame.rgb if keep_rgb else None,
         )
+
+    if pending_settle_sample is not None and scene_sample_count == 0:
+        sampled_count += 1
+        yield pending_settle_sample
 
     logger.info(
         "自适应抽帧完成 (%s): 扫描 %d 帧，质检剔除 %d 帧，入选 %d 帧",

@@ -146,17 +146,24 @@ class SamplingConfig:
         scan_max_width: 底层解码缩略图最大宽度（像素）。
         scan_max_height: 底层解码缩略图最大高度（像素）。
         static_interval_sec: 静止镜头低频保底采样间隔（秒）。
-        motion_threshold: 归一化帧间运动强度触发阈值（0.0~1.0）。
+        motion_threshold: 全图归一化帧间运动强度触发阈值（0.0~1.0）。
+        local_motion_threshold: 局部高变化区（Top-K%）归一化运动触发阈值（0.0~1.0），
+            专门用于捕捉“背景静止、人物转头或表情突变”的局部变化。
+        local_motion_top_ratio: 局部运动统计取变化最剧烈像素的比例（0.01~0.5，默认 0.15）。
         burst_min_interval_sec: 剧烈运动峰值补采的最小冷却间隔（秒）。
+        scene_settle_sec: 镜头起首稳定等待时间（秒），避免长镜头刚切入时的转头/淡入帧抢占首帧。
         quality: 便宜质检阈值配置。
     """
 
     scan_fps: float = 4.0
     scan_max_width: int = 320
     scan_max_height: int = 320
-    static_interval_sec: float = 1.5
+    static_interval_sec: float = 1.0
     motion_threshold: float = 0.08
+    local_motion_threshold: float = 0.14
+    local_motion_top_ratio: float = 0.15
     burst_min_interval_sec: float = 0.25
+    scene_settle_sec: float = 0.25
     quality: QualityConfig = field(default_factory=QualityConfig)
 
     def __post_init__(self) -> None:
@@ -176,11 +183,30 @@ class SamplingConfig:
             max_val=1.0,
             inclusive_min=False,
         )
+        _validate_float(
+            self.local_motion_threshold,
+            "local_motion_threshold",
+            min_val=0.0,
+            max_val=1.0,
+            inclusive_min=False,
+        )
+        _validate_float(
+            self.local_motion_top_ratio,
+            "local_motion_top_ratio",
+            min_val=0.01,
+            max_val=0.5,
+        )
         burst_interval = _validate_float(
             self.burst_min_interval_sec,
             "burst_min_interval_sec",
             min_val=0.0,
             inclusive_min=False,
+        )
+        _validate_float(
+            self.scene_settle_sec,
+            "scene_settle_sec",
+            min_val=0.0,
+            max_val=2.0,
         )
         if burst_interval > static_interval:
             raise ConfigError(
@@ -215,18 +241,21 @@ class SamplingConfig:
         preset_defaults: dict[AnalysisPreset, dict[str, Any]] = {
             AnalysisPreset.FAST: {
                 "scan_fps": 2.0,
-                "static_interval_sec": 2.0,
+                "static_interval_sec": 1.5,
                 "burst_min_interval_sec": 0.4,
+                "local_motion_threshold": 0.18,
             },
             AnalysisPreset.BALANCED: {
                 "scan_fps": 4.0,
-                "static_interval_sec": 1.5,
+                "static_interval_sec": 1.0,
                 "burst_min_interval_sec": 0.25,
+                "local_motion_threshold": 0.14,
             },
             AnalysisPreset.ACCURATE: {
                 "scan_fps": 6.0,
-                "static_interval_sec": 1.0,
+                "static_interval_sec": 0.7,
                 "burst_min_interval_sec": 0.2,
+                "local_motion_threshold": 0.10,
             },
         }
         params = dict(preset_defaults[parsed])

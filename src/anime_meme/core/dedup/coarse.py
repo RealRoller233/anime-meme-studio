@@ -24,6 +24,37 @@ logger = get_logger(__name__)
 PHASH_BITS = 64
 _PHASH_DCT_SIZE = 32
 _PHASH_LOW_FREQ_SIZE = 8
+_LOCAL_DIFF_THUMB_SIZE = 64
+_LOCAL_DIFF_TOP_RATIO = 0.05
+
+
+def _compute_tiny_gray_thumb(arr: np.ndarray) -> np.ndarray:
+    """生成 64x64 极小灰度缩略图（仅 4 KB），用于 pHash 命中时的局部差分保护。"""
+    if arr.shape[2] == 4:
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGBA2GRAY)
+    else:
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    return cv2.resize(
+        gray,
+        (_LOCAL_DIFF_THUMB_SIZE, _LOCAL_DIFF_THUMB_SIZE),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _compute_local_change_score(thumb_a: np.ndarray, thumb_b: np.ndarray) -> float:
+    """计算两张 64x64 缩略图去整体亮度偏移后的 Top-10% 局部绝对差分（0.0 ~ 1.0）。
+
+    先减去各自均值可抵抗轻微全局曝光波动，同时敏锐保留背景不变时的局部转头/表情差分。
+    """
+    a = thumb_a.astype(np.float32)
+    b = thumb_b.astype(np.float32)
+    a -= float(a.mean())
+    b -= float(b.mean())
+    diff = np.abs(a - b).ravel()
+    top_k = max(1, int(round(diff.size * _LOCAL_DIFF_TOP_RATIO)))
+    split_idx = diff.size - top_k
+    top_vals = np.partition(diff, split_idx)[split_idx:]
+    return float(min(1.0, top_vals.mean() / 255.0))
 
 
 def _normalize_image_array(image: np.ndarray) -> np.ndarray:
@@ -125,10 +156,17 @@ def compute_fingerprint(image: np.ndarray) -> ImageFingerprint:
 class CoarseDeduplicator:
     """两级轻量图像粗去重器（SHA-256 精确去重 + 64 位 pHash 近似去重）。
 
-    内部仅维护轻量的哈希指纹索引，不保存原始图像数组，可安全用于长视频流式处理。
+    支持可选的局部差分保护（默认开启）：当全图 pHash 相似但局部主体（如人物转头、
+    换表情）发生明显变化时放行保留，避免同一背景下的正脸被侧脸误去重。
+    内部仅维护轻量的哈希指纹与 64x64 极小灰度缩略图，可安全用于长视频流式处理。
     """
 
-    def __init__(self, similarity_threshold: float = 0.90) -> None:
+    def __init__(
+        self,
+        similarity_threshold: float = 0.90,
+        *,
+        local_diff_protect_threshold: float | None = 0.14,
+    ) -> None:
         if isinstance(similarity_threshold, bool) or not isinstance(
             similarity_threshold, (int, float)
         ):
@@ -141,9 +179,25 @@ class CoarseDeduplicator:
                 f"similarity_threshold 必须在 [0.0, 1.0] 范围内，当前值: {similarity_threshold!r}"
             )
 
+        parsed_protect: float | None = None
+        if local_diff_protect_threshold is not None:
+            if isinstance(local_diff_protect_threshold, bool) or not isinstance(
+                local_diff_protect_threshold, (int, float)
+            ):
+                raise ConfigError(
+                    "local_diff_protect_threshold 必须为数字或 None"
+                )
+            protect_val = float(local_diff_protect_threshold)
+            if not math.isfinite(protect_val) or protect_val <= 0.0 or protect_val > 1.0:
+                raise ConfigError(
+                    "local_diff_protect_threshold 必须在 (0.0, 1.0] 范围内"
+                )
+            parsed_protect = protect_val
+
         self._similarity_threshold = threshold
+        self._local_diff_protect_threshold = parsed_protect
         self._sha256_index: dict[str, tuple[str, int]] = {}
-        self._phash_entries: list[tuple[str, int]] = []
+        self._phash_entries: list[tuple[str, int, np.ndarray | None]] = []
 
     @classmethod
     def from_selection_profile(cls, profile: SelectionProfile) -> CoarseDeduplicator:
@@ -200,42 +254,68 @@ class CoarseDeduplicator:
                 fingerprint=fingerprint,
             )
 
-        # 第二级：64 位 pHash 近似匹配
+        # 第二级：64 位 pHash 近似匹配（带可选局部变化差分保护）
         current_phash = compute_phash(arr)
+        current_thumb = (
+            _compute_tiny_gray_thumb(arr)
+            if self._local_diff_protect_threshold is not None
+            else None
+        )
         fingerprint = ImageFingerprint(sha256=sha256_digest, phash=current_phash)
 
         best_matched_id: str | None = None
         best_distance: int | None = None
         best_similarity = 0.0
+        best_thumb: np.ndarray | None = None
 
-        for existing_id, existing_phash in self._phash_entries:
+        for existing_id, existing_phash, existing_thumb in self._phash_entries:
             dist = (current_phash ^ existing_phash).bit_count()
+            sim = 1.0 - (dist / PHASH_BITS)
             if best_distance is None or dist < best_distance:
                 best_distance = dist
                 best_matched_id = existing_id
-                best_similarity = 1.0 - (dist / PHASH_BITS)
+                best_similarity = sim
+                best_thumb = existing_thumb
                 if dist == 0:
                     break
 
         if best_distance is not None and best_similarity >= self._similarity_threshold:
-            logger.debug(
-                "粗去重感知哈希命中 pHash: %s -> %s (sim=%.3f, dist=%d)",
-                item_id,
-                best_matched_id,
-                best_similarity,
-                best_distance,
-            )
-            return DedupResult(
-                is_duplicate=True,
-                reason=DedupReason.PERCEPTUAL_PHASH,
-                matched_id=best_matched_id,
-                similarity=best_similarity,
-                hamming_distance=best_distance,
-                fingerprint=fingerprint,
-            )
+            protected_by_local_diff = False
+            if (
+                self._local_diff_protect_threshold is not None
+                and current_thumb is not None
+                and best_thumb is not None
+            ):
+                local_diff = _compute_local_change_score(best_thumb, current_thumb)
+                if local_diff >= self._local_diff_protect_threshold:
+                    protected_by_local_diff = True
+                    logger.debug(
+                        "粗去重局部差分保护放行: %s vs %s (phash_sim=%.3f, local_diff=%.3f)",
+                        item_id,
+                        best_matched_id,
+                        best_similarity,
+                        local_diff,
+                    )
+
+            if not protected_by_local_diff:
+                logger.debug(
+                    "粗去重感知哈希命中 pHash: %s -> %s (sim=%.3f, dist=%d)",
+                    item_id,
+                    best_matched_id,
+                    best_similarity,
+                    best_distance,
+                )
+                return DedupResult(
+                    is_duplicate=True,
+                    reason=DedupReason.PERCEPTUAL_PHASH,
+                    matched_id=best_matched_id,
+                    similarity=best_similarity,
+                    hamming_distance=best_distance,
+                    fingerprint=fingerprint,
+                )
 
         self._sha256_index[sha256_digest] = (item_id, current_phash)
-        self._phash_entries.append((item_id, current_phash))
+        self._phash_entries.append((item_id, current_phash, current_thumb))
         return DedupResult(
             is_duplicate=False,
             reason=DedupReason.UNIQUE,

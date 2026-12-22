@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 2（零 AI MVP 基础闭环 / CLI）收官完成**（分支 `ai/phase2-mvp-cli`）→ 待合并并确认后启动 **Phase 3**
+- **当前阶段**：**Phase 2.5（零 AI 抽帧防漏优化与防护）已完成**（分支 `ai/phase2-sampling-tuning`）→ 待合并并实测后启动 **Phase 3**
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #6 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #7 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -14,13 +14,14 @@
 - [x] Phase 2 视频流式读取与镜头切分（PR #4 已合并）：实现 `src/anime_meme/core/video/`（`VideoMetadata`、`DecodedFrame`、`SceneSegment`、`probe_video`、`iter_video_frames`、`detect_scenes`），使用 PyAV 动态合成测试视频完成自动化验证，全量 47 项单元测试 0 警告通过
 - [x] Phase 2 便宜质检与混合自适应抽帧（PR #5 已合并）：实现 `src/anime_meme/core/vision/`（`QualityConfig`、`FrameQualityMetrics`、`SamplingConfig`、`SampledFrame`、`evaluate_frame_quality`、`compute_frame_motion`、`iter_adaptive_frames`），支持黑屏/白屏/纯色/模糊剔除（保护动漫平涂平静帧）、静止镜头低频保底与剧烈运动峰值补采，全量 54 项单元测试 0 警告通过
 - [x] Phase 2 粗去重与静态图编码导出（PR #6 已合并）：实现 `src/anime_meme/core/dedup/`（SHA-256 + 基于 `cv2.dct` 的 64 位 pHash 粗去重器 `CoarseDeduplicator`）与 `src/anime_meme/core/encoding/`（基于 `Pillow>=11.2` 的静态图导出 `save_static_image`，默认 PNG 含 `PngInfo` 元数据，支持 JPEG/WebP/AVIF 与 LANCZOS 等比例缩小），全量 61 项单元测试 0 警告通过
-- [x] Phase 2 端到端零 AI MVP 流水线与命令行入口：新增原画质按时间戳流式回取 `iter_frames_at_timestamps()`、端到端编排 `src/anime_meme/core/pipeline/`（`run_mvp_pipeline` + `manifest.json`）与 CLI（`src/anime_meme/cli.py` + `anime-meme` 命令注册），通过端到端集成测试，全量 64 项测试 0 警告通过
+- [x] Phase 2 端到端零 AI MVP 流水线与命令行入口（PR #7 已合并）：新增原画质按时间戳流式回取 `iter_frames_at_timestamps()`、端到端编排 `src/anime_meme/core/pipeline/`（`run_mvp_pipeline` + `manifest.json`）与 CLI（`src/anime_meme/cli.py` + `anime-meme` 命令注册），全量 64 项测试 0 警告通过
+- [x] Phase 2.5 零 AI 防漏优化与 `.gitignore` 防护：新增 Top-15% 局部高变化区运动检测 `compute_local_motion()`、镜头起首稳定等待与中后段保底采样、粗去重器 64×64 缩略图 Top-5% 局部差分保护（防止同一背景下人物转正/换表情被全图 pHash 误杀）、CLI 微调参数（`--static-interval` / `--local-motion-threshold`），并将 `*.png`/`*.jpg`/`*.jpeg`/`*.webp`/`*.avif`/`*.gif` 加入 `.gitignore` 防误提交，全量 67 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
 - **视频解码与镜头切分方案**：选用 `PyAV`（`av>=13.0`）流式生成器逐帧解码 + `PySceneDetect`（`scenedetect>=0.6.4`，显式指定 `backend="pyav"`，`AdaptiveDetector` 默认）。实测 `scenedetect 0.7.4` 已直接依赖 `opencv-python`，为避免同一虚拟环境中 `opencv-python` 与 `opencv-python-headless` 互相覆写 `cv2`，`pyproject.toml` 暂不重复声明 `opencv-python-headless`（后续引入 `PySide6` 或在无图形库 CI 环境如遇冲突再通过依赖覆写统一替换）。
-- **低清质检与自适应抽帧方案**：零新增依赖，复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差（跨分辨率一致、对动漫平涂保守防误杀），采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存，联动 `AnalysisPreset`（`fast`/`balanced`/`accurate`）。
-- **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash（免去引入 `imagehash` 连带拉取 `scipy`/`PyWavelets` 的大包负担），配合 `hashlib.sha256` 构成两级轻量低内存粗去重；静态图编码引入 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
+- **低清质检与自适应抽帧方案**：零新增依赖，复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差（跨分辨率一致、对动漫平涂保守防误杀），采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存；Phase 2.5 补充局部 Top-15% 运动峰值检测、镜头起首 0.25s 稳定窗口与中后段保底采样，降低背景静止时漏掉人物转正的概率。
+- **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash + `hashlib.sha256` 构成两级粗去重，并在 Phase 2.5 增加 64×64 缩略图去均值 Top-5% 局部差分保护，防止同背景下脸部表情/朝向变化被全图 pHash 误删；静态图编码使用 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
 - **MVP 端到端回取与 CLI 方案**：采用「320px 低清流式初筛+去重 → 原画质按升序时间戳流式回取导出」两阶段架构，兼顾低内存高速度与原片高清画质；CLI 采用标准库 `argparse`，零新增依赖。
 
 ## 开发环境与待确认项
@@ -28,7 +29,8 @@
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一阶段候选任务（Phase 3，待用户确认优先级）
-1. **动图 GIF 编码与三层动态裁剪闭环**（响应用户关切）：实现基于 FFmpeg 两遍调色板（`palettegen` / `paletteuse`）+ 文件大小预算自动降级的 GIF/Animated WebP/APNG 编码器，落地「`MotionEnvelope` → `CropRegion` → `OutputCanvas`」三层动态裁剪（运动完整优先 + 严格比例补边）与基于运动热区的动作片段自动截取，接入 CLI 支持导出 GIF。
-2. **软字幕解析与字幕双维度筛选基础**（`pysubs2` + PyAV 字幕轨，三模式软排序）。
-3. **本地 SQLite 素材元数据管理**（支持秒级重新裁剪与重新编码）。
+## 下一阶段路线（Phase 3，按用户实测需求串联规划）
+1. **Phase 3A（AI 主体识别与正脸优先）**：接入 ONNX Runtime（CUDA 优先 + CPU 保底）+ 轻量动漫人头/人脸/人物检测与动漫多标签主体识别，落地人物 / 动物 / 风景多选参数筛选（`--subjects`），并从根源解决人物正脸优先检出。
+2. **Phase 3B（中心定位自定义宽高比留白裁剪）**：基于 3A 检出的人物/动物边界框，实现可指定高宽比（如 `1:1` / `4:3` / `16:9`）与留白边框比例的静态智能裁剪引擎（防裁切头部）。
+3. **Phase 3C（动图 GIF 编码与三层动态裁剪）**：复用 3A/3B 能力，实现 FFmpeg 两遍调色板（`palettegen`/`paletteuse`）+ 体积预算自动降级 GIF 编码器与「`MotionEnvelope` → `CropRegion` → `OutputCanvas`」三层动态裁剪。
+4. **后续扩展**：软字幕解析与双维度筛选、本地 SQLite 素材库管理。

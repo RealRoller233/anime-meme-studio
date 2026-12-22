@@ -130,3 +130,51 @@ def compute_frame_motion(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
 
     diff = cv2.absdiff(prev_gray, curr_gray)
     return float(diff.mean() / 255.0)
+
+
+def compute_local_motion(
+    prev_gray: np.ndarray,
+    curr_gray: np.ndarray,
+    *,
+    top_ratio: float = 0.15,
+) -> float:
+    """计算两帧之间变化最剧烈的 Top-K% 局部区域归一化运动强度（0.0 ~ 1.0）。
+
+    在动漫静态背景（占画面 70%~85%）下，人物转头、睁眼或切换表情往往无法显著拉高
+    全图均值；本函数使用 O(N) ``np.partition`` 提取变化最大的局部区域均值，
+    专门用于捕捉背景静止时的主体局部变化。
+
+    Args:
+        prev_gray: 上一有效帧的二维灰度数组。
+        curr_gray: 当前帧的二维灰度数组。
+        top_ratio: 统计变化最大像素的占比（0.01 ~ 0.5，默认 0.15）。
+
+    Returns:
+        float: 局部高变化区归一化平均差分强度（0.0 ~ 1.0）。
+    """
+    if prev_gray.ndim != 2 or curr_gray.ndim != 2:
+        raise ConfigError("compute_local_motion 仅接受二维灰度图像数组")
+    if isinstance(top_ratio, bool) or not isinstance(top_ratio, (int, float)):
+        raise ConfigError("top_ratio 必须为数字")
+    ratio = float(top_ratio)
+    if ratio < 0.01 or ratio > 0.5:
+        raise ConfigError(f"top_ratio 必须在 [0.01, 0.5] 范围内，当前值: {top_ratio!r}")
+
+    if prev_gray.shape != curr_gray.shape:
+        target_h, target_w = curr_gray.shape
+        prev_gray = cv2.resize(
+            prev_gray, (target_w, target_h), interpolation=cv2.INTER_AREA
+        )
+
+    diff = cv2.absdiff(prev_gray, curr_gray).ravel()
+    total_pixels = diff.size
+    if total_pixels == 0:
+        return 0.0
+
+    top_k = max(1, int(round(total_pixels * ratio)))
+    if top_k >= total_pixels:
+        return float(diff.mean() / 255.0)
+
+    split_idx = total_pixels - top_k
+    top_values = np.partition(diff, split_idx)[split_idx:]
+    return float(top_values.mean() / 255.0)
