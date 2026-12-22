@@ -42,15 +42,23 @@ def _compute_tiny_gray_thumb(arr: np.ndarray) -> np.ndarray:
 
 
 def _compute_local_change_score(thumb_a: np.ndarray, thumb_b: np.ndarray) -> float:
-    """计算两张 64x64 缩略图去整体亮度偏移后的 Top-10% 局部绝对差分（0.0 ~ 1.0）。
+    """计算两张 64x64 缩略图对齐全局亮度与对比度后的 Top-5% 局部绝对差分（0.0 ~ 1.0）。
 
-    先减去各自均值可抵抗轻微全局曝光波动，同时敏锐保留背景不变时的局部转头/表情差分。
+    先对齐均值与标准差，可消除淡入/淡出（乘性变暗或变白）造成的虚假局部差分，
+    同时敏锐保留背景不变时的局部转头/五官表情变化。
     """
     a = thumb_a.astype(np.float32)
     b = thumb_b.astype(np.float32)
-    a -= float(a.mean())
-    b -= float(b.mean())
-    diff = np.abs(a - b).ravel()
+    a_mean, b_mean = float(a.mean()), float(b.mean())
+    a_std, b_std = float(a.std()), float(b.std())
+
+    if a_std < 3.0 or b_std < 3.0:
+        b_aligned = np.clip(b - b_mean + a_mean, 0.0, 255.0)
+    else:
+        gain = float(np.clip(a_std / b_std, 0.2, 5.0))
+        b_aligned = np.clip((b - b_mean) * gain + a_mean, 0.0, 255.0)
+
+    diff = np.abs(a - b_aligned).ravel()
     top_k = max(1, int(round(diff.size * _LOCAL_DIFF_TOP_RATIO)))
     split_idx = diff.size - top_k
     top_vals = np.partition(diff, split_idx)[split_idx:]

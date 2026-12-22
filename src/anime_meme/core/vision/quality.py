@@ -109,15 +109,44 @@ def evaluate_frame_quality(
     )
 
 
-def compute_frame_motion(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
+def _align_luma_contrast(
+    ref_gray: np.ndarray,
+    target_gray: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """将 target_gray 的全局亮度均值与对比度（标准差）线性对齐到 ref_gray。
+
+    用于剥离淡入黑屏、淡出白屏等全局线性光暗渐变，使后续差分仅反映真实的
+    画面空间结构与主体动作变化；限制增益区间 [0.2, 5.0] 以避免暗部噪点被过度放大。
+    """
+    ref = ref_gray.astype(np.float32)
+    tgt = target_gray.astype(np.float32)
+    ref_mean, tgt_mean = float(ref.mean()), float(tgt.mean())
+    ref_std, tgt_std = float(ref.std()), float(tgt.std())
+
+    if ref_std < 3.0 or tgt_std < 3.0:
+        aligned_tgt = np.clip(tgt - tgt_mean + ref_mean, 0.0, 255.0)
+        return ref, aligned_tgt
+
+    gain = float(np.clip(ref_std / tgt_std, 0.2, 5.0))
+    aligned_tgt = np.clip((tgt - tgt_mean) * gain + ref_mean, 0.0, 255.0)
+    return ref, aligned_tgt
+
+
+def compute_frame_motion(
+    prev_gray: np.ndarray,
+    curr_gray: np.ndarray,
+    *,
+    ignore_global_fade: bool = True,
+) -> float:
     """计算两帧低清灰度图之间的归一化平均绝对运动差分强度（0.0 ~ 1.0）。
 
     Args:
         prev_gray: 上一有效帧的二维灰度数组。
         curr_gray: 当前帧的二维灰度数组。
+        ignore_global_fade: 是否先对齐全局亮度与对比度以消除淡入/淡出假运动，默认 True。
 
     Returns:
-        float: 归一化运动强度；完全静止接近 0.0，画面剧烈变化时显著增大。
+        float: 归一化运动强度；完全静止或纯淡入淡出接近 0.0，结构/动作剧烈变化时显著增大。
     """
     if prev_gray.ndim != 2 or curr_gray.ndim != 2:
         raise ConfigError("compute_frame_motion 仅接受二维灰度图像数组")
@@ -128,6 +157,13 @@ def compute_frame_motion(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
             prev_gray, (target_w, target_h), interpolation=cv2.INTER_AREA
         )
 
+    if ignore_global_fade:
+        ref, aligned_curr = _align_luma_contrast(prev_gray, curr_gray)
+        aligned_diff = float(np.abs(ref - aligned_curr).mean() / 255.0)
+        # 仅当线性亮暗对齐后全图结构高度一致（纯淡入/淡出）时，以结构残差抑制假运动
+        if aligned_diff < 0.06:
+            return aligned_diff
+
     diff = cv2.absdiff(prev_gray, curr_gray)
     return float(diff.mean() / 255.0)
 
@@ -137,17 +173,19 @@ def compute_local_motion(
     curr_gray: np.ndarray,
     *,
     top_ratio: float = 0.15,
+    ignore_global_fade: bool = True,
 ) -> float:
     """计算两帧之间变化最剧烈的 Top-K% 局部区域归一化运动强度（0.0 ~ 1.0）。
 
     在动漫静态背景（占画面 70%~85%）下，人物转头、睁眼或切换表情往往无法显著拉高
     全图均值；本函数使用 O(N) ``np.partition`` 提取变化最大的局部区域均值，
-    专门用于捕捉背景静止时的主体局部变化。
+    并默认先对齐全局亮度与对比度以屏蔽淡入/淡出转场的假峰值。
 
     Args:
         prev_gray: 上一有效帧的二维灰度数组。
         curr_gray: 当前帧的二维灰度数组。
         top_ratio: 统计变化最大像素的占比（0.01 ~ 0.5，默认 0.15）。
+        ignore_global_fade: 是否先对齐全局亮度与对比度以消除淡入/淡出假运动，默认 True。
 
     Returns:
         float: 局部高变化区归一化平均差分强度（0.0 ~ 1.0）。
@@ -165,6 +203,21 @@ def compute_local_motion(
         prev_gray = cv2.resize(
             prev_gray, (target_w, target_h), interpolation=cv2.INTER_AREA
         )
+
+    if ignore_global_fade:
+        ref, aligned_curr = _align_luma_contrast(prev_gray, curr_gray)
+        aligned_flat = np.abs(ref - aligned_curr).ravel()
+        total_pixels = aligned_flat.size
+        if total_pixels == 0:
+            return 0.0
+        top_k = max(1, int(round(total_pixels * ratio)))
+        if top_k >= total_pixels:
+            aligned_local = float(aligned_flat.mean() / 255.0)
+        else:
+            split_idx = total_pixels - top_k
+            aligned_local = float(np.partition(aligned_flat, split_idx)[split_idx:].mean() / 255.0)
+        if aligned_local < 0.08:
+            return aligned_local
 
     diff = cv2.absdiff(prev_gray, curr_gray).ravel()
     total_pixels = diff.size

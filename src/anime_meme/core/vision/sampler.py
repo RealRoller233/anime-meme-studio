@@ -150,6 +150,7 @@ def _stream_adaptive_frames(
     scene_ptr = 0
     active_scene_index: int | None = None
     prev_gray: np.ndarray | None = None
+    prev_luma: float | None = None
     last_sampled_ts: float | None = None
     scene_sample_count = 0
     pending_settle_sample: SampledFrame | None = None
@@ -173,13 +174,14 @@ def _stream_adaptive_frames(
         current_scene = resolved_scenes[scene_ptr]
 
         if active_scene_index != current_scene.scene_index:
-            # 若上一镜头在稳定窗口内就结束（或后半段全被质检拦截），兜底产出暂存首帧
+            # 若上一镜头在稳定/淡入窗口内就结束（或后半段全被质检拦截），兜底产出暂存最佳帧
             if pending_settle_sample is not None and scene_sample_count == 0:
                 sampled_count += 1
                 yield pending_settle_sample
 
             active_scene_index = current_scene.scene_index
             prev_gray = None
+            prev_luma = None
             last_sampled_ts = None
             scene_sample_count = 0
             pending_settle_sample = None
@@ -190,37 +192,53 @@ def _stream_adaptive_frames(
         )
         if not quality.passed:
             rejected_count += 1
+            # 即使前几帧因过黑/纯暗被质检拦截，仍更新 prev_luma 以便准确识别随后的淡入过程
+            prev_luma = quality.mean_luma
             continue
 
         global_motion = (
-            compute_frame_motion(prev_gray, eval_gray)
+            compute_frame_motion(prev_gray, eval_gray, ignore_global_fade=True)
             if prev_gray is not None
             else 0.0
         )
         local_motion = (
             compute_local_motion(
-                prev_gray, eval_gray, top_ratio=config.local_motion_top_ratio
+                prev_gray,
+                eval_gray,
+                top_ratio=config.local_motion_top_ratio,
+                ignore_global_fade=True,
             )
             if prev_gray is not None
             else 0.0
         )
+        luma_delta = (quality.mean_luma - prev_luma) if prev_luma is not None else 0.0
         effective_motion = max(global_motion, local_motion)
         prev_gray = eval_gray
+        prev_luma = quality.mean_luma
 
         reason: SampleReason | None = None
         if scene_sample_count == 0:
-            # 长镜头跳过刚切入极短的不稳定过渡期，优先取稳定后的清晰代表帧
+            scene_elapsed = frame.timestamp_sec - current_scene.start_sec
+            # 1) 长镜头跳过刚切入极短的不稳定过渡期
             in_settle_window = (
                 config.scene_settle_sec > 0.0
                 and current_scene.duration_sec >= max(config.scene_settle_sec * 2.4, 0.6)
-                and (frame.timestamp_sec - current_scene.start_sec)
-                < config.scene_settle_sec - 1e-6
+                and scene_elapsed < config.scene_settle_sec - 1e-6
             )
-            if in_settle_window:
-                if (
+            # 2) 若镜头正处于黑屏/暗态单调淡入（亮度连续快速上升），等待亮度趋稳再取清晰首帧
+            is_fading_in = (
+                scene_elapsed < min(current_scene.duration_sec * 0.75, 1.8)
+                and luma_delta >= 6.0
+                and effective_motion < config.local_motion_threshold
+            )
+            if in_settle_window or is_fading_in:
+                # 兜底暂存帧优先保留更亮（若正在淡入）或更清晰的一帧
+                should_replace = (
                     pending_settle_sample is None
+                    or (is_fading_in and quality.mean_luma > pending_settle_sample.quality.mean_luma)
                     or quality.sharpness > pending_settle_sample.quality.sharpness
-                ):
+                )
+                if should_replace:
                     pending_settle_sample = SampledFrame(
                         scene_index=current_scene.scene_index,
                         frame_index=frame.frame_index,

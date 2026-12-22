@@ -137,6 +137,27 @@ def test_coarse_dedup_local_diff_protects_face_change_on_same_background() -> No
     assert protected.unique_count == 2
 
 
+def test_coarse_dedup_merges_fade_to_black_and_fade_to_white_frames() -> None:
+    """验证同一画面线性淡出变黑/变白时不会被局部差分保护误放行，应合并去重。"""
+    dedup = CoarseDeduplicator(
+        similarity_threshold=0.90,
+        local_diff_protect_threshold=0.14,
+    )
+    base = _make_scene_image("a")
+    faded_dark = np.clip(base.astype(np.float32) * 0.4, 0, 255).astype(np.uint8)
+    faded_white = np.clip(base.astype(np.float32) * 0.4 + 150.0, 0, 255).astype(np.uint8)
+
+    assert dedup.check_and_add("orig", base).is_duplicate is False
+    dark_res = dedup.check_and_add("fade_dark", faded_dark)
+    white_res = dedup.check_and_add("fade_white", faded_white)
+
+    assert dark_res.is_duplicate is True
+    assert dark_res.reason is DedupReason.PERCEPTUAL_PHASH
+    assert white_res.is_duplicate is True
+    assert white_res.reason is DedupReason.PERCEPTUAL_PHASH
+    assert dedup.unique_count == 1
+
+
 def test_coarse_dedup_invalid_inputs() -> None:
     """验证非法阈值、空标识或非法图像数组抛出 ConfigError。"""
     with pytest.raises(ConfigError):

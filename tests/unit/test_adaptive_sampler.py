@@ -211,3 +211,60 @@ def test_short_scene_captures_late_front_face_via_local_motion_and_midpoint(
     assert len(samples) >= 2
     assert any(s.timestamp_sec >= 0.6 - 1e-3 for s in samples)
     assert any(s.reason is SampleReason.MOTION_PEAK for s in samples)
+
+
+def test_fade_in_and_fade_out_do_not_spam_motion_peaks(tmp_path: Path) -> None:
+    """模拟淡入+正常+淡出转场视频：验证淡出不触发假运动峰值，淡入优先取亮稳后清晰帧。"""
+    width, height, fps = 320, 180, 10
+    video_path = tmp_path / "fade_transition.mp4"
+    base_img = _draw_static_anime_scene(width, height)
+
+    with av.open(str(video_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        codec_ctx = getattr(stream, "cctx", stream.codec_context)
+        codec_ctx.width = width
+        codec_ctx.height = height
+        codec_ctx.pix_fmt = "yuv420p"
+
+        # 0.0~1.0s：从 0.1 线性淡入到 1.0（10 帧）
+        for idx in range(10):
+            alpha = 0.1 + 0.09 * idx
+            img = np.clip(base_img.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        # 1.0~2.0s：正常亮度稳定画面（10 帧）
+        for _ in range(10):
+            frame = av.VideoFrame.from_ndarray(base_img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        # 2.0~3.5s：从 1.0 线性淡出到 0.05（15 帧）
+        for idx in range(15):
+            alpha = max(0.05, 1.0 - 0.065 * idx)
+            img = np.clip(base_img.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        for packet in stream.encode():
+            container.mux(packet)
+
+    scenes = [
+        SceneSegment(scene_index=0, start_sec=0.0, end_sec=3.5, start_frame=0, end_frame=35)
+    ]
+    samples = list(
+        iter_adaptive_frames(
+            video_path,
+            scenes=scenes,
+            config=SamplingConfig.from_analysis_preset(AnalysisPreset.BALANCED),
+            keep_rgb=True,
+        )
+    )
+
+    # 1. 整个纯淡入/淡出过程不应触发任何虚假的 MOTION_PEAK
+    assert all(s.reason is not SampleReason.MOTION_PEAK for s in samples)
+    # 2. 淡入首帧应跳过最初半黑阶段，等到亮度接近正常后再选中
+    assert len(samples) >= 1
+    assert samples[0].quality.mean_luma >= 150.0

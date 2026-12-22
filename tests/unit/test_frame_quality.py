@@ -106,6 +106,24 @@ def test_compute_local_motion_catches_face_turn_on_static_background() -> None:
     assert local_score > global_score * 3.0
 
 
+def test_motion_ignores_linear_fade_to_black_and_white() -> None:
+    """验证纯全局淡出黑屏或淡出白屏不会触发虚假的高运动得分。"""
+    base = _make_clean_anime_style_frame(320, 180)
+    faded_dark = np.clip(base.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+    faded_white = np.clip(base.astype(np.float32) * 0.45 + 140.0, 0, 255).astype(np.uint8)
+
+    gray_base = to_eval_gray(base, eval_width=320)
+    gray_dark = to_eval_gray(faded_dark, eval_width=320)
+    gray_white = to_eval_gray(faded_white, eval_width=320)
+
+    # 关闭淡入淡出抑制时原始差分很大；默认开启后结构差分应接近 0
+    assert compute_frame_motion(gray_base, gray_dark, ignore_global_fade=False) > 0.3
+    assert compute_frame_motion(gray_base, gray_dark, ignore_global_fade=True) < 0.03
+    assert compute_local_motion(gray_base, gray_dark, ignore_global_fade=True) < 0.05
+    assert compute_frame_motion(gray_base, gray_white, ignore_global_fade=True) < 0.03
+    assert compute_local_motion(gray_base, gray_white, ignore_global_fade=True) < 0.05
+
+
 def test_quality_validation_errors() -> None:
     """验证非法图像形状或非法阈值配置抛出 ConfigError。"""
     with pytest.raises(ConfigError):

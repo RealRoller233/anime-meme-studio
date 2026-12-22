@@ -15,13 +15,13 @@
 - [x] Phase 2 便宜质检与混合自适应抽帧（PR #5 已合并）：实现 `src/anime_meme/core/vision/`（`QualityConfig`、`FrameQualityMetrics`、`SamplingConfig`、`SampledFrame`、`evaluate_frame_quality`、`compute_frame_motion`、`iter_adaptive_frames`），支持黑屏/白屏/纯色/模糊剔除（保护动漫平涂平静帧）、静止镜头低频保底与剧烈运动峰值补采，全量 54 项单元测试 0 警告通过
 - [x] Phase 2 粗去重与静态图编码导出（PR #6 已合并）：实现 `src/anime_meme/core/dedup/`（SHA-256 + 基于 `cv2.dct` 的 64 位 pHash 粗去重器 `CoarseDeduplicator`）与 `src/anime_meme/core/encoding/`（基于 `Pillow>=11.2` 的静态图导出 `save_static_image`，默认 PNG 含 `PngInfo` 元数据，支持 JPEG/WebP/AVIF 与 LANCZOS 等比例缩小），全量 61 项单元测试 0 警告通过
 - [x] Phase 2 端到端零 AI MVP 流水线与命令行入口（PR #7 已合并）：新增原画质按时间戳流式回取 `iter_frames_at_timestamps()`、端到端编排 `src/anime_meme/core/pipeline/`（`run_mvp_pipeline` + `manifest.json`）与 CLI（`src/anime_meme/cli.py` + `anime-meme` 命令注册），全量 64 项测试 0 警告通过
-- [x] Phase 2.5 零 AI 防漏优化与 `.gitignore` 防护：新增 Top-15% 局部高变化区运动检测 `compute_local_motion()`、镜头起首稳定等待与中后段保底采样、粗去重器 64×64 缩略图 Top-5% 局部差分保护（防止同一背景下人物转正/换表情被全图 pHash 误杀）、CLI 微调参数（`--static-interval` / `--local-motion-threshold`），并将 `*.png`/`*.jpg`/`*.jpeg`/`*.webp`/`*.avif`/`*.gif` 加入 `.gitignore` 防误提交，全量 67 项测试 0 警告通过
+- [x] Phase 2.5 零 AI 防漏与转场去重优化：新增 Top-15% 局部高变化区运动检测 `compute_local_motion()`、镜头起首稳定等待与中后段保底采样、全局亮暗/对比度对齐（消除淡入黑屏/淡出白屏转场的假运动峰值与半黑抢帧）、粗去重器 64×64 缩略图均值+标准差对齐 Top-5% 局部差分保护（兼顾保护同背景转正与合并淡出重复帧）、CLI 微调参数（`--static-interval` / `--local-motion-threshold`），并将 `*.png`/`*.jpg`/`*.jpeg`/`*.webp`/`*.avif`/`*.gif` 加入 `.gitignore` 防误提交，全量 70 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
 - **视频解码与镜头切分方案**：选用 `PyAV`（`av>=13.0`）流式生成器逐帧解码 + `PySceneDetect`（`scenedetect>=0.6.4`，显式指定 `backend="pyav"`，`AdaptiveDetector` 默认）。实测 `scenedetect 0.7.4` 已直接依赖 `opencv-python`，为避免同一虚拟环境中 `opencv-python` 与 `opencv-python-headless` 互相覆写 `cv2`，`pyproject.toml` 暂不重复声明 `opencv-python-headless`（后续引入 `PySide6` 或在无图形库 CI 环境如遇冲突再通过依赖覆写统一替换）。
-- **低清质检与自适应抽帧方案**：零新增依赖，复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差（跨分辨率一致、对动漫平涂保守防误杀），采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存；Phase 2.5 补充局部 Top-15% 运动峰值检测、镜头起首 0.25s 稳定窗口与中后段保底采样，降低背景静止时漏掉人物转正的概率。
-- **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash + `hashlib.sha256` 构成两级粗去重，并在 Phase 2.5 增加 64×64 缩略图去均值 Top-5% 局部差分保护，防止同背景下脸部表情/朝向变化被全图 pHash 误删；静态图编码使用 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
+- **低清质检与自适应抽帧方案**：零新增依赖，复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差（跨分辨率一致、对动漫平涂保守防误杀），采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存；Phase 2.5 补充局部 Top-15% 运动峰值检测、镜头起首 0.25s 稳定窗口与中后段保底采样，并引入全局亮暗/对比度线性对齐与淡入等待，兼顾防漏人物正脸与屏蔽淡入/淡出转场假峰值。
+- **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash + `hashlib.sha256` 构成两级粗去重，并在 Phase 2.5 增加 64×64 缩略图均值+标准差对齐 Top-5% 局部差分保护，既防同背景下脸部表情/朝向变化被全图 pHash 误删，又能准确合并不同暗度的淡入/淡出重复帧；静态图编码使用 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
 - **MVP 端到端回取与 CLI 方案**：采用「320px 低清流式初筛+去重 → 原画质按升序时间戳流式回取导出」两阶段架构，兼顾低内存高速度与原片高清画质；CLI 采用标准库 `argparse`，零新增依赖。
 
 ## 开发环境与待确认项
