@@ -92,3 +92,5 @@ anime-meme-studio/
 │   ├── integration/
 │   └── fixtures/
 └── scripts/
+```
+
