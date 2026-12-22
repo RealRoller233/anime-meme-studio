@@ -10,6 +10,7 @@ from anime_meme.core.vision.models import (
 )
 from anime_meme.core.vision.quality import (
     compute_frame_motion,
+    compute_local_motion,
     evaluate_frame_quality,
     to_eval_gray,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "SampledFrame",
     "SamplingConfig",
     "compute_frame_motion",
+    "compute_local_motion",
     "evaluate_frame_quality",
     "iter_adaptive_frames",
     "to_eval_gray",

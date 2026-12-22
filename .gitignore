@@ -27,6 +27,14 @@ output/
 *.pt
 *.pth
 
+# 测试与导出的表情包图片（防止误提交到 GitHub；如确需提交图标/文档图请使用 git add -f 或添加 ! 例外）
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.avif
+*.gif
+
 # 本地数据库与缓存
 *.db
 *.sqlite3

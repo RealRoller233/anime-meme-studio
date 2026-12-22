@@ -10,6 +10,7 @@ from anime_meme.core.exceptions import ConfigError
 from anime_meme.core.vision.models import QualityConfig, QualityRejectReason
 from anime_meme.core.vision.quality import (
     compute_frame_motion,
+    compute_local_motion,
     evaluate_frame_quality,
     to_eval_gray,
 )
@@ -83,6 +84,44 @@ def test_compute_frame_motion_distinguishes_static_and_dynamic() -> None:
 
     dynamic_score = compute_frame_motion(gray_a, gray_b)
     assert dynamic_score > 0.2
+
+
+def test_compute_local_motion_catches_face_turn_on_static_background() -> None:
+    """背景 85% 静止而仅局部人脸区域变化时，局部运动得分应远高于全图平均差分。"""
+    frame_side = _make_clean_anime_style_frame(320, 180)
+    frame_front = frame_side.copy()
+    # 仅改变中心约 12% 区域（模拟人物侧脸转正/换表情，背景完全不变）
+    cv2.rectangle(frame_front, (125, 55), (195, 130), (30, 30, 60), thickness=-1)
+    cv2.circle(frame_front, (148, 82), 8, (250, 250, 250), thickness=-1)
+    cv2.circle(frame_front, (172, 82), 8, (250, 250, 250), thickness=-1)
+
+    gray_a = to_eval_gray(frame_side, eval_width=320)
+    gray_b = to_eval_gray(frame_front, eval_width=320)
+
+    global_score = compute_frame_motion(gray_a, gray_b)
+    local_score = compute_local_motion(gray_a, gray_b, top_ratio=0.15)
+
+    assert global_score < 0.08
+    assert local_score > 0.15
+    assert local_score > global_score * 3.0
+
+
+def test_motion_ignores_linear_fade_to_black_and_white() -> None:
+    """验证纯全局淡出黑屏或淡出白屏不会触发虚假的高运动得分。"""
+    base = _make_clean_anime_style_frame(320, 180)
+    faded_dark = np.clip(base.astype(np.float32) * 0.45, 0, 255).astype(np.uint8)
+    faded_white = np.clip(base.astype(np.float32) * 0.45 + 140.0, 0, 255).astype(np.uint8)
+
+    gray_base = to_eval_gray(base, eval_width=320)
+    gray_dark = to_eval_gray(faded_dark, eval_width=320)
+    gray_white = to_eval_gray(faded_white, eval_width=320)
+
+    # 关闭淡入淡出抑制时原始差分很大；默认开启后结构差分应接近 0
+    assert compute_frame_motion(gray_base, gray_dark, ignore_global_fade=False) > 0.3
+    assert compute_frame_motion(gray_base, gray_dark, ignore_global_fade=True) < 0.03
+    assert compute_local_motion(gray_base, gray_dark, ignore_global_fade=True) < 0.05
+    assert compute_frame_motion(gray_base, gray_white, ignore_global_fade=True) < 0.03
+    assert compute_local_motion(gray_base, gray_white, ignore_global_fade=True) < 0.05
 
 
 def test_quality_validation_errors() -> None:

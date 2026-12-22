@@ -23,6 +23,7 @@ from anime_meme.core.env_check import check_environment
 from anime_meme.core.exceptions import AnimeMemeError
 from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_mvp_pipeline
+from anime_meme.core.vision.models import SamplingConfig
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,6 +110,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="覆盖粗去重相似度阈值（0.0 ~ 1.0，越高越严格）",
     )
     extract_parser.add_argument(
+        "--static-interval",
+        type=float,
+        default=None,
+        help="覆盖静止镜头低频保底采样间隔（秒，如 0.8 或 1.2）",
+    )
+    extract_parser.add_argument(
+        "--local-motion-threshold",
+        type=float,
+        default=None,
+        help="覆盖局部变化区（转头/表情）峰值补采阈值（0.0 ~ 1.0，越小越灵敏）",
+    )
+    extract_parser.add_argument(
         "--max-export",
         type=int,
         default=None,
@@ -170,6 +183,20 @@ def _handle_extract(args: argparse.Namespace) -> int:
             export=replace(config.export, image_format=ImageFormat(args.image_format)),
         )
 
+    sampling_config: SamplingConfig | None = None
+    if args.static_interval is not None or args.local_motion_threshold is not None:
+        base_sampling = SamplingConfig.from_analysis_preset(
+            config.selection.analysis_preset
+        )
+        sampling_overrides: dict[str, object] = {}
+        if args.static_interval is not None:
+            sampling_overrides["static_interval_sec"] = args.static_interval
+            if args.static_interval < base_sampling.burst_min_interval_sec:
+                sampling_overrides["burst_min_interval_sec"] = args.static_interval
+        if args.local_motion_threshold is not None:
+            sampling_overrides["local_motion_threshold"] = args.local_motion_threshold
+        sampling_config = replace(base_sampling, **sampling_overrides)  # type: ignore[arg-type]
+
     effective_log_level = args.log_level if args.log_level is not None else config.log_level
     setup_logging(level=effective_log_level)
 
@@ -177,6 +204,7 @@ def _handle_extract(args: argparse.Namespace) -> int:
         args.video,
         config=config,
         output_dir=args.output_dir,
+        sampling_config=sampling_config,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
