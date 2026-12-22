@@ -1,0 +1,29 @@
+"""传统 CV 便宜质检与混合自适应抽帧子包（纯 Python 核心层，严禁导入 PySide6）。"""
+
+from anime_meme.core.vision.models import (
+    FrameQualityMetrics,
+    QualityConfig,
+    QualityRejectReason,
+    SampledFrame,
+    SampleReason,
+    SamplingConfig,
+)
+from anime_meme.core.vision.quality import (
+    compute_frame_motion,
+    evaluate_frame_quality,
+    to_eval_gray,
+)
+from anime_meme.core.vision.sampler import iter_adaptive_frames
+
+__all__ = [
+    "FrameQualityMetrics",
+    "QualityConfig",
+    "QualityRejectReason",
+    "SampleReason",
+    "SampledFrame",
+    "SamplingConfig",
+    "compute_frame_motion",
+    "evaluate_frame_quality",
+    "iter_adaptive_frames",
+    "to_eval_gray",
+]
