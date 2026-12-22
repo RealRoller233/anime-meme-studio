@@ -1,0 +1,64 @@
+# Anime Meme Studio 默认配置文件
+# 对应代码结构：src/anime_meme/core/config.py -> AppConfig
+
+# 筛选与分析偏好（SelectionProfile）
+selection:
+  # 表情夸张度三档预设：low（平静/三无=0.15）| medium（均衡=0.50）| high（夸张颜艺=0.85）
+  # 注意：仅用于筛选偏好，绝不修改原图像素
+  expression_preset: medium
+  # 表情夸张度连续滑杆值（0.0 ~ 1.0）
+  expression_preference: 0.5
+  # 钟形匹配容差宽度（0.0 < sigma <= 1.0）
+  expression_sigma: 0.25
+
+  # 字幕筛选模式：special_priority（特殊字幕优先）| no_subtitle_priority（无字幕优先）| unlimited（不限制）
+  subtitle_mode: special_priority
+  # 是否严格剔除不符合字幕条件的画面（默认 false，采用软排序防止全硬字幕番剧输出 0 张）
+  subtitle_strict_filter: false
+  # 允许的最大字幕遮挡画面比例（0.0 ~ 1.0）
+  subtitle_max_occlusion: 0.25
+
+  # 素材主体类别多选：human（人物）| animal（动物）| scenery（风景）| all（全部）
+  subject_categories:
+    - human
+
+  # 分析精度与性能档位：fast | balanced | accurate
+  analysis_preset: balanced
+  # 分析时间范围（秒），null 表示分析整部视频
+  start_sec: null
+  end_sec: null
+  # 自动去重相似度阈值（0.0 ~ 1.0）
+  dedup_threshold: 0.9
+
+# 裁剪与媒体导出设置（MediaExportProfile）
+export:
+  # 静态图默认格式：png（可选 jpeg | webp | avif）
+  image_format: png
+  image_max_width: 1024
+  image_max_height: 1024
+  image_quality: 92
+
+  # 动态图默认格式：gif（可选 webp | apng）
+  animated_format: gif
+  # GIF 三层动态裁剪策略：
+  # motion_priority_flexible_ratio（默认，动作完整优先，允许适当偏离固定比例）
+  # strict_ratio_with_padding（严格比例 + 边缘补边）
+  gif_crop_mode: motion_priority_flexible_ratio
+  # MotionEnvelope -> CropRegion 的留白边距比例（0.0 ~ 0.5）
+  crop_padding_ratio: 0.12
+  # 严格比例模式下的补边方式：blur | solid | transparent
+  padding_fill_mode: blur
+
+  gif_max_width: 480
+  gif_max_height: 480
+  gif_fps: 12
+  gif_max_duration_sec: 4.0
+  # 动态图文件大小预算上限（MB）
+  gif_max_size_mb: 5.0
+
+# 推理硬件偏好：auto | cpu | cuda | dml | coreml（无独显自动回退 CPU）
+device_preference: auto
+# 日志输出级别：DEBUG | INFO | WARNING | ERROR | CRITICAL
+log_level: INFO
+# 默认导出目录
+output_dir: output
