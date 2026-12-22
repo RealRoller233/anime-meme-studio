@@ -1,0 +1,212 @@
+"""Phase 2 零 AI MVP 端到端流水线与命令行入口（CLI）的集成测试。
+
+动态合成 640x360 多镜头测试视频（黑屏过场 + 静止镜头 + 剧烈变化镜头），
+完整验证「视频探测 → 镜头切分 → 便宜质检与自适应抽帧 → 粗去重 → 原画质回取 → PNG 导出 + manifest.json」。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import av
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from anime_meme.cli import main as cli_main
+from anime_meme.core.config import (
+    AnalysisPreset,
+    AppConfig,
+    ImageFormat,
+    MediaExportProfile,
+    SelectionProfile,
+)
+from anime_meme.core.pipeline import run_mvp_pipeline
+
+
+def _draw_scene_a_static(width: int, height: int) -> np.ndarray:
+    """绘制清晰静止镜头（模拟动漫平静人物构图）。"""
+    img = np.full((height, width, 3), (224, 232, 240), dtype=np.uint8)
+    cv2.circle(img, (width // 2, height // 2), 95, (250, 226, 212), thickness=-1)
+    cv2.circle(img, (width // 2, height // 2), 95, (25, 25, 30), thickness=4)
+    cv2.circle(img, (width // 2 - 35, height // 2 - 15), 11, (40, 45, 85), thickness=-1)
+    cv2.circle(img, (width // 2 + 35, height // 2 - 15), 11, (40, 45, 85), thickness=-1)
+    cv2.line(
+        img,
+        (width // 2 - 22, height // 2 + 40),
+        (width // 2 + 22, height // 2 + 40),
+        (45, 35, 35),
+        thickness=4,
+    )
+    return img
+
+
+def _draw_scene_b_dynamic(width: int, height: int, step: int) -> np.ndarray:
+    """绘制视觉变化明显的多姿态镜头（确保产生多张非重复候选）。"""
+    img = np.full((height, width, 3), (30, 45, 110), dtype=np.uint8)
+    variant = step % 3
+    if variant == 0:
+        cv2.rectangle(img, (40, 40), (260, 320), (245, 215, 45), thickness=-1)
+        cv2.circle(img, (480, 180), 90, (230, 60, 70), thickness=-1)
+    elif variant == 1:
+        img[:, :] = (235, 220, 75)
+        cv2.line(img, (0, height - 1), (width - 1, 0), (35, 35, 40), thickness=36)
+        cv2.rectangle(img, (220, 80), (420, 280), (45, 175, 90), thickness=-1)
+    else:
+        img[:, :] = (35, 155, 85)
+        cv2.circle(img, (180, 180), 110, (245, 245, 245), thickness=-1)
+        cv2.rectangle(img, (360, 50), (600, 310), (210, 40, 140), thickness=-1)
+    return img
+
+
+def _create_hd_test_video(
+    output_path: Path,
+    *,
+    width: int = 640,
+    height: int = 360,
+    fps: int = 10,
+) -> Path:
+    """合成 7 秒 640x360 测试 MP4：0~1s 黑屏，1~4s 静止清晰，4~7s 多姿态剧烈变化。"""
+    black = np.zeros((height, width, 3), dtype=np.uint8)
+    static_img = _draw_scene_a_static(width, height)
+
+    with av.open(str(output_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        codec_ctx = getattr(stream, "cctx", stream.codec_context)
+        codec_ctx.width = width
+        codec_ctx.height = height
+        codec_ctx.pix_fmt = "yuv420p"
+
+        # 0~1s 黑屏
+        for _ in range(fps * 1):
+            frame = av.VideoFrame.from_ndarray(black, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        # 1~4s 静止清晰画面
+        for _ in range(fps * 3):
+            frame = av.VideoFrame.from_ndarray(static_img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        # 4~7s 剧烈变化画面（每 0.5 秒切换一种截然不同的构图）
+        for idx in range(fps * 3):
+            dyn = _draw_scene_b_dynamic(width, height, idx // 5)
+            frame = av.VideoFrame.from_ndarray(dyn, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        for packet in stream.encode():
+            container.mux(packet)
+
+    return output_path
+
+
+def test_mvp_pipeline_end_to_end_exports_hd_png_and_manifest(tmp_path: Path) -> None:
+    """验证完整端到端流水线：过滤黑屏、去重、回取原片 640x360 高清导出并写 manifest。"""
+    video_path = _create_hd_test_video(tmp_path / "anime_ep01.mp4")
+    out_dir = tmp_path / "memes_out"
+
+    config = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            dedup_threshold=0.90,
+        ),
+        export=MediaExportProfile(
+            image_format=ImageFormat.PNG,
+            image_max_width=1024,
+            image_max_height=1024,
+        ),
+    )
+
+    report = run_mvp_pipeline(video_path, config=config, output_dir=out_dir)
+
+    assert report.video_width == 640
+    assert report.video_height == 360
+    assert report.scene_count >= 2
+    assert report.sampled_count >= report.exported_count
+    # 静止镜头与多构图变化镜头都应有产出，且至少去重拦截了部分重复帧
+    assert report.exported_count >= 3
+    assert report.dedup_dropped_count >= 1
+    assert report.manifest_path == out_dir / "manifest.json"
+    assert report.manifest_path.exists()
+
+    # 验证所有导出图均为原片高清 640x360（而非初筛 320px 缩略图），且不含 0~1s 黑屏
+    for item in report.items:
+        assert item.timestamp_sec >= 0.9
+        assert item.width == 640
+        assert item.height == 360
+        assert item.file_path.exists()
+        with Image.open(item.file_path) as img:
+            assert img.format == "PNG"
+            assert img.size == (640, 360)
+            assert img.info["source_video"] == "anime_ep01.mp4"
+            assert img.info["generator"] == "anime-meme-studio"
+
+    # 验证 manifest.json 内容与 report 一致
+    manifest_data = json.loads(report.manifest_path.read_text(encoding="utf-8"))
+    assert manifest_data["stats"]["exported_count"] == report.exported_count
+    assert len(manifest_data["items"]) == report.exported_count
+
+
+def test_mvp_pipeline_respects_max_exports_limit(tmp_path: Path) -> None:
+    """验证 max_exports 上限准确生效且支持关闭 manifest 写入。"""
+    video_path = _create_hd_test_video(tmp_path / "limit_test.mp4")
+    out_dir = tmp_path / "limited_out"
+
+    report = run_mvp_pipeline(
+        video_path,
+        output_dir=out_dir,
+        max_exports=2,
+        write_manifest=False,
+    )
+
+    assert report.exported_count == 2
+    assert report.manifest_path is None
+    assert not (out_dir / "manifest.json").exists()
+    assert len(list(out_dir.glob("*.png"))) == 2
+
+
+def test_cli_env_and_extract_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 CLI env 与 extract 子命令正常执行，以及异常输入返回非 0 退出码。"""
+    # 1. env --json
+    code_env = cli_main(["env", "--json"])
+    assert code_env == 0
+    env_payload = json.loads(capsys.readouterr().out)
+    assert "python_version" in env_payload
+    assert "ffmpeg_available" in env_payload
+
+    # 2. extract 正常导出 WebP
+    video_path = _create_hd_test_video(tmp_path / "cli_sample.mp4")
+    out_dir = tmp_path / "cli_out"
+    code_extract = cli_main(
+        [
+            "extract",
+            str(video_path),
+            "-o",
+            str(out_dir),
+            "--preset",
+            "fast",
+            "--format",
+            "webp",
+            "--max-export",
+            "2",
+            "--log-level",
+            "WARNING",
+        ]
+    )
+    assert code_extract == 0
+    stdout_text = capsys.readouterr().out
+    assert "提取完成" in stdout_text
+    assert len(list(out_dir.glob("*.webp"))) >= 1
+    assert (out_dir / "manifest.json").exists()
+
+    # 3. 缺失视频文件应打印清晰错误并返回退出码 1
+    code_missing = cli_main(["extract", str(tmp_path / "not_found.mp4")])
+    assert code_missing == 1
+    err_text = capsys.readouterr().err
+    assert "错误" in err_text

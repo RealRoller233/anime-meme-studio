@@ -1,0 +1,241 @@
+"""零 AI MVP 端到端静态表情包提取流水线。
+
+采用「低清流式初筛与去重 + 原画质按需流式回取导出」两阶段架构：
+1. 探测视频元信息并切分镜头（PyAV + PySceneDetect）；
+2. 单遍低清流式扫描：便宜质检 + 混合自适应抽帧 + 两级粗去重（仅保留轻量元数据）；
+3. 按升序时间戳回取原分辨率帧，按 MediaExportProfile 编码导出并写入 manifest.json。
+
+全程保持常量级内存占用，属于纯 Python 核心层，严禁导入 PySide6。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from anime_meme.core.config import AppConfig, ImageFormat
+from anime_meme.core.dedup.coarse import CoarseDeduplicator
+from anime_meme.core.encoding.image_encoder import save_static_image
+from anime_meme.core.exceptions import ConfigError, ExportError
+from anime_meme.core.logging_setup import get_logger
+from anime_meme.core.pipeline.models import ExportedCandidate, MvpPipelineReport
+from anime_meme.core.video.reader import iter_frames_at_timestamps, probe_video
+from anime_meme.core.video.scene_detector import detect_scenes
+from anime_meme.core.vision.models import SamplingConfig
+from anime_meme.core.vision.sampler import iter_adaptive_frames
+
+logger = get_logger(__name__)
+
+_FORMAT_EXTENSIONS: dict[ImageFormat, str] = {
+    ImageFormat.PNG: "png",
+    ImageFormat.JPEG: "jpg",
+    ImageFormat.WEBP: "webp",
+    ImageFormat.AVIF: "avif",
+}
+
+
+@dataclass(frozen=True)
+class _PendingExportMeta:
+    """第一阶段初筛+去重后保留的轻量待导出元数据（不持有图像数组）。"""
+
+    scene_index: int
+    frame_index: int
+    timestamp_sec: float
+    sample_reason: str
+    sharpness: float
+    motion_score: float
+    sha256: str
+    phash_hex: str
+
+
+def _sanitize_stem(stem: str) -> str:
+    """清理视频文件名主干中的不安全路径字符，生成跨平台安全前缀。"""
+    cleaned = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", stem).strip("_")
+    return cleaned[:48] if cleaned else "video"
+
+
+def run_mvp_pipeline(
+    video_path: str | Path,
+    *,
+    config: AppConfig | None = None,
+    output_dir: str | Path | None = None,
+    sampling_config: SamplingConfig | None = None,
+    max_exports: int | None = None,
+    write_manifest: bool = True,
+) -> MvpPipelineReport:
+    """执行零 AI MVP 端到端静态表情包提取流程。
+
+    Args:
+        video_path: 输入本地视频路径。
+        config: 可选 ``AppConfig`` 总配置；为 None 时采用默认配置。
+        output_dir: 可选导出目录路径（优先级高于 ``config.output_dir``）。
+        sampling_config: 可选自定义抽帧阈值配置；为 None 时联动 ``config.selection.analysis_preset``。
+        max_exports: 可选最大导出张数上限（正整数）；达到上限即停止扫描以节省时间。
+        write_manifest: 是否在输出目录生成 ``manifest.json`` 清单文件，默认 True。
+
+    Returns:
+        MvpPipelineReport: 包含统计摘要与每张导出图元数据的完整报告对象。
+
+    Raises:
+        ConfigError: 配置对象或参数非法时抛出。
+        VideoReadError: 视频打开、切分或解码失败时抛出。
+        ExportError: 导出图片或写入清单文件失败时抛出。
+    """
+    if config is None:
+        effective_config = AppConfig()
+    elif isinstance(config, AppConfig):
+        effective_config = config
+    else:
+        raise ConfigError("config 必须为 AppConfig 实例")
+
+    if max_exports is not None:
+        if isinstance(max_exports, bool) or not isinstance(max_exports, int) or max_exports < 1:
+            raise ConfigError(f"max_exports 必须为正整数，当前值: {max_exports!r}")
+
+    if not isinstance(write_manifest, bool):
+        raise ConfigError(
+            f"write_manifest 必须为布尔值，实际为 {type(write_manifest).__name__}"
+        )
+
+    target_dir = Path(output_dir) if output_dir is not None else Path(effective_config.output_dir)
+
+    # 1. 探测原视频元信息
+    metadata = probe_video(video_path)
+    logger.info(
+        "开始零 AI MVP 流水线: %s (%dx%d, %.2f fps, %.2fs)",
+        metadata.path.name,
+        metadata.width,
+        metadata.height,
+        metadata.fps,
+        metadata.duration_sec,
+    )
+
+    # 2. 镜头切分
+    scenes = detect_scenes(
+        metadata.path,
+        start_sec=effective_config.selection.start_sec,
+        end_sec=effective_config.selection.end_sec,
+    )
+
+    # 3 & 4. 第一阶段：低清流式抽帧 + 便宜质检 + 两级粗去重（不缓存原图）
+    deduplicator = CoarseDeduplicator.from_selection_profile(effective_config.selection)
+    pending_exports: list[_PendingExportMeta] = []
+    sampled_count = 0
+    dedup_dropped_count = 0
+
+    for sample in iter_adaptive_frames(
+        metadata.path,
+        scenes=scenes,
+        config=sampling_config,
+        selection_profile=effective_config.selection,
+        keep_rgb=True,
+    ):
+        assert sample.rgb is not None
+        sampled_count += 1
+        candidate_id = f"s{sample.scene_index:03d}_f{sample.frame_index:06d}"
+        dedup_res = deduplicator.check_and_add(candidate_id, sample.rgb)
+        if dedup_res.is_duplicate:
+            dedup_dropped_count += 1
+            continue
+
+        pending_exports.append(
+            _PendingExportMeta(
+                scene_index=sample.scene_index,
+                frame_index=sample.frame_index,
+                timestamp_sec=sample.timestamp_sec,
+                sample_reason=sample.reason.value,
+                sharpness=sample.quality.sharpness,
+                motion_score=sample.motion_score,
+                sha256=dedup_res.fingerprint.sha256,
+                phash_hex=dedup_res.fingerprint.phash_hex,
+            )
+        )
+        if max_exports is not None and len(pending_exports) >= max_exports:
+            logger.info("已达到 max_exports=%d 上限，提前结束初筛扫描。", max_exports)
+            break
+
+    # 5. 第二阶段：按升序时间戳回取原分辨率帧并编码导出
+    exported_items: list[ExportedCandidate] = []
+    safe_stem = _sanitize_stem(metadata.path.stem)
+    file_ext = _FORMAT_EXTENSIONS[effective_config.export.image_format]
+
+    if pending_exports:
+        target_timestamps = [item.timestamp_sec for item in pending_exports]
+        hq_frames = iter_frames_at_timestamps(metadata.path, target_timestamps)
+
+        for pending, hq_frame in zip(pending_exports, hq_frames):
+            ts_ms = int(round(pending.timestamp_sec * 1000))
+            file_name = (
+                f"{safe_stem}_s{pending.scene_index:03d}"
+                f"_t{ts_ms:07d}_f{pending.frame_index:06d}.{file_ext}"
+            )
+            file_path = target_dir / file_name
+            png_metadata = {
+                "generator": "anime-meme-studio",
+                "source_video": metadata.path.name,
+                "scene_index": str(pending.scene_index),
+                "frame_index": str(pending.frame_index),
+                "timestamp_sec": f"{pending.timestamp_sec:.4f}",
+                "sample_reason": pending.sample_reason,
+                "sharpness": f"{pending.sharpness:.2f}",
+                "phash": pending.phash_hex,
+                "sha256": pending.sha256,
+            }
+            saved = save_static_image(
+                hq_frame.rgb,
+                file_path,
+                profile=effective_config.export,
+                metadata=png_metadata,
+            )
+            exported_items.append(
+                ExportedCandidate(
+                    file_name=file_name,
+                    file_path=saved.path,
+                    scene_index=pending.scene_index,
+                    frame_index=pending.frame_index,
+                    timestamp_sec=pending.timestamp_sec,
+                    sample_reason=pending.sample_reason,
+                    sharpness=pending.sharpness,
+                    motion_score=pending.motion_score,
+                    sha256=pending.sha256,
+                    phash_hex=pending.phash_hex,
+                    format=saved.format.value,
+                    width=saved.width,
+                    height=saved.height,
+                    file_size_bytes=saved.file_size_bytes,
+                )
+            )
+
+    manifest_path: Path | None = (target_dir / "manifest.json") if write_manifest else None
+    report = MvpPipelineReport(
+        source_video=metadata.path,
+        output_dir=target_dir,
+        manifest_path=manifest_path,
+        video_width=metadata.width,
+        video_height=metadata.height,
+        video_fps=metadata.fps,
+        video_duration_sec=metadata.duration_sec,
+        scene_count=len(scenes),
+        sampled_count=sampled_count,
+        dedup_dropped_count=dedup_dropped_count,
+        exported_count=len(exported_items),
+        items=tuple(exported_items),
+    )
+
+    if manifest_path is not None:
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(report.to_json(indent=2), encoding="utf-8")
+        except OSError as exc:
+            raise ExportError(f"写入清单文件失败 ({manifest_path}): {exc}") from exc
+
+    logger.info(
+        "零 AI MVP 流水线完成: 镜头 %d 个，初筛 %d 帧，去重拦截 %d 帧，导出 %d 张 -> %s",
+        report.scene_count,
+        report.sampled_count,
+        report.dedup_dropped_count,
+        report.exported_count,
+        target_dir,
+    )
+    return report
