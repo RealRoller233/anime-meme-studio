@@ -33,8 +33,8 @@ def _make_animation_frames(
 
 
 def test_encode_animated_gif_two_pass_palette(tmp_path: Path) -> None:
-    """验证 FFmpeg 两遍调色板成功导出可播放的多帧 GIF。"""
-    frames = _make_animation_frames(count=10, width=240, height=160)
+    """验证默认不限体积（gif_max_size_mb=None）+ FFmpeg Lanczos/split/palettegen 导出高质量 GIF。"""
+    frames = _make_animation_frames(count=10, width=320, height=180)
     out_gif = tmp_path / "out" / "sample.gif"
 
     res = encode_animated_frames(
@@ -42,21 +42,23 @@ def test_encode_animated_gif_two_pass_palette(tmp_path: Path) -> None:
         out_gif,
         profile=MediaExportProfile(
             animated_format=AnimatedFormat.GIF,
-            gif_fps=10,
-            gif_max_size_mb=5.0,
+            gif_fps=15,
         ),
+        target_size=(240, 136),
     )
 
     assert res.path == out_gif
     assert res.format is AnimatedFormat.GIF
     assert res.width == 240
-    assert res.height == 160
+    assert res.height == 136
+    assert res.fps == pytest.approx(15.0)
     assert res.frame_count == 10
     assert res.file_size_bytes > 0
     assert res.degraded_steps == 0
 
     with Image.open(out_gif) as loaded:
         assert loaded.format == "GIF"
+        assert loaded.size == (240, 136)
         assert getattr(loaded, "n_frames", 1) == 10
 
 

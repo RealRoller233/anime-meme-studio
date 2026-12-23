@@ -357,7 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--fps",
         type=int,
         default=None,
-        help="动图输出帧率（1 ~ 60，默认 12）",
+        help="动图输出帧率（1 ~ 60，默认 15）",
     )
     gif_parser.add_argument(
         "--max-duration",
@@ -369,19 +369,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-size-mb",
         type=float,
         default=None,
-        help="单个动图文件大小预算上限（MB，默认 5.0，超限时自动温和降级重试）",
+        help="可选单个动图体积上限（MB，默认不限制画质优先；传入如 5.0 时超限自动降级）",
     )
     gif_parser.add_argument(
         "--max-width",
         type=int,
         default=None,
-        help="动图输出画布最大宽度上限（像素，默认 480）",
+        help="动图输出画布最大宽度上限（像素，默认 640）",
     )
     gif_parser.add_argument(
         "--max-height",
         type=int,
         default=None,
-        help="动图输出画布最大高度上限（像素，默认 480）",
+        help="动图输出画布最大高度上限（像素，默认 640）",
     )
     gif_parser.add_argument(
         "--use-ai",

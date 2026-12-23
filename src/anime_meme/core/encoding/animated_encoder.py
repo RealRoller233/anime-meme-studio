@@ -1,8 +1,8 @@
-"""基于 FFmpeg 两遍调色板与文件大小预算降级的动图编码器。
+"""基于 FFmpeg 单遍滤镜图调色板（Lanczos + split/palettegen/paletteuse）的动图编码器。
 
-默认导出高质量 GIF（``palettegen=stats_mode=diff`` + ``paletteuse`` 两遍调色板），
-扩展支持 Animated WebP 与 APNG；超出 ``MediaExportProfile.gif_max_size_mb`` 预算时，
-自动按梯度降色数 / 微缩分辨率 / 微降帧率重试，绝不内嵌 AGPL 的 ``gifski``。
+默认导出高画质 GIF（``scale=W:H:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse``），
+扩展支持 Animated WebP 与 APNG；默认不限体积、画质优先，当显式配置了
+``MediaExportProfile.gif_max_size_mb`` 时自动按梯度温和降级重试，绝不内嵌 AGPL 的 ``gifski``。
 属于纯 Python 核心层，严禁导入 PySide6。
 """
 
@@ -10,12 +10,10 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
@@ -75,34 +73,25 @@ def _normalize_frames(frames: Sequence[np.ndarray]) -> tuple[list[np.ndarray], s
     return normalized, pix_fmt
 
 
-def _resample_and_scale_frames(
+def _resample_frames(
     frames: list[np.ndarray],
     *,
-    scale_factor: float,
     fps_factor: float,
     base_fps: float,
 ) -> tuple[list[np.ndarray], float]:
-    """按降级系数微缩帧尺寸与抽减帧率，返回新帧序列与新 FPS。"""
+    """仅在触发极严体积预算降级时微降帧率。"""
     if fps_factor < 0.99 and len(frames) > 4:
         target_count = max(2, int(round(len(frames) * fps_factor)))
         indices = np.linspace(0, len(frames) - 1, target_count, dtype=int)
         selected = [frames[int(i)] for i in indices]
         new_fps = max(1.0, base_fps * (target_count / len(frames)))
-    else:
-        selected = frames
-        new_fps = base_fps
+        return selected, new_fps
+    return frames, base_fps
 
-    if scale_factor < 0.99:
-        src_h, src_w = selected[0].shape[:2]
-        new_w = max(16, int(round(src_w * scale_factor)) & ~1)
-        new_h = max(16, int(round(src_h * scale_factor)) & ~1)
-        resized = [
-            np.ascontiguousarray(cv2.resize(f, (new_w, new_h), interpolation=cv2.INTER_AREA))
-            for f in selected
-        ]
-        return resized, new_fps
 
-    return selected, new_fps
+def _even_dim(val: int, min_val: int = 16) -> int:
+    clamped = max(min_val, val)
+    return clamped if clamped % 2 == 0 else clamped - 1
 
 
 def _run_ffmpeg_pipe(
@@ -135,14 +124,16 @@ def _encode_once(
     target_path: Path,
     fmt: AnimatedFormat,
     *,
+    out_width: int,
+    out_height: int,
     max_colors: int,
-    dither: str,
     webp_quality: int,
     loop: int,
 ) -> int:
-    """执行单次 FFmpeg 动图编码并返回输出文件字节数。"""
-    height, width = frames[0].shape[:2]
+    """使用单次 FFmpeg 进程 + Lanczos 缩放与滤镜图编码动图并返回文件字节数。"""
+    src_h, src_w = frames[0].shape[:2]
     raw_bytes = b"".join(frame.tobytes() for frame in frames)
+
     input_args = [
         ffmpeg_bin,
         "-y",
@@ -155,41 +146,44 @@ def _encode_once(
         "-pix_fmt",
         pix_fmt,
         "-s",
-        f"{width}x{height}",
+        f"{src_w}x{src_h}",
         "-r",
         f"{fps:.4f}",
         "-i",
         "pipe:0",
     ]
 
-    if fmt is AnimatedFormat.GIF:
-        reserve_transparent = "1" if pix_fmt == "rgba" else "0"
-        with tempfile.TemporaryDirectory(prefix="anime_meme_pal_") as tmp_dir:
-            palette_path = Path(tmp_dir) / "palette.png"
-            # Pass 1: 生成针对当前动画运动区域优化的专属调色板
-            pass1_cmd = [
-                *input_args,
-                "-vf",
-                f"palettegen=max_colors={max_colors}:stats_mode=diff:reserve_transparent={reserve_transparent}",
-                str(palette_path),
-            ]
-            _run_ffmpeg_pipe(pass1_cmd, raw_bytes)
+    scale_prefix = (
+        f"scale={out_width}:{out_height}:flags=lanczos,"
+        if (out_width != src_w or out_height != src_h)
+        else ""
+    )
 
-            # Pass 2: 使用定制调色板 + 抖动算法编码高质量 GIF
-            pass2_cmd = [
-                *input_args,
-                "-i",
-                str(palette_path),
-                "-lavfi",
-                f"paletteuse=dither={dither}:diff_mode=rectangle",
-                "-loop",
-                str(loop),
-                str(target_path),
-            ]
-            _run_ffmpeg_pipe(pass2_cmd, raw_bytes)
-    elif fmt is AnimatedFormat.WEBP:
+    if fmt is AnimatedFormat.GIF:
+        pal_opts: list[str] = []
+        if max_colors < 256:
+            pal_opts.append(f"max_colors={max_colors}")
+        if pix_fmt == "rgba":
+            pal_opts.append("reserve_transparent=1")
+        pal_filter = (
+            f"palettegen={':'.join(pal_opts)}" if pal_opts else "palettegen"
+        )
+        # 单进程滤镜图：Lanczos 缩放 -> split -> palettegen + paletteuse（无需写临时调色板）
+        vf_expr = f"{scale_prefix}split[a][b];[a]{pal_filter}[p];[b][p]paletteuse"
         cmd = [
             *input_args,
+            "-vf",
+            vf_expr,
+            "-loop",
+            str(loop),
+            str(target_path),
+        ]
+        _run_ffmpeg_pipe(cmd, raw_bytes)
+    elif fmt is AnimatedFormat.WEBP:
+        vf_args = ["-vf", f"scale={out_width}:{out_height}:flags=lanczos"] if scale_prefix else []
+        cmd = [
+            *input_args,
+            *vf_args,
             "-c:v",
             "libwebp",
             "-lossless",
@@ -204,8 +198,10 @@ def _encode_once(
         ]
         _run_ffmpeg_pipe(cmd, raw_bytes)
     elif fmt is AnimatedFormat.APNG:
+        vf_args = ["-vf", f"scale={out_width}:{out_height}:flags=lanczos"] if scale_prefix else []
         cmd = [
             *input_args,
+            *vf_args,
             "-f",
             "apng",
             "-plays",
@@ -227,19 +223,22 @@ def encode_animated_frames(
     *,
     profile: MediaExportProfile | None = None,
     fps: float | None = None,
+    target_size: tuple[int, int] | None = None,
     loop: int = 0,
-    dither: str = "sierra2_4a",
     max_colors: int = 256,
 ) -> ExportedAnimation:
-    """将帧序列编码为高质量动图表情包，并按 ``gif_max_size_mb`` 自动降级重试。
+    """将帧序列通过 FFmpeg Lanczos + ``split/palettegen/paletteuse`` 编码为高画质动图。
+
+    默认不限体积（``profile.gif_max_size_mb is None``），一次输出最佳画质；
+    仅当显式设置 ``gif_max_size_mb`` 且超出预算时，才按梯度温和降级重试。
 
     Args:
         frames: 同尺寸的 RGB/RGBA 帧数组序列。
         output_path: 目标输出路径（父目录自动创建）。
-        profile: 可选 ``MediaExportProfile``；为 None 时采用默认配置（GIF, 12fps, 5MB上限）。
+        profile: 可选 ``MediaExportProfile``；为 None 时采用默认配置（GIF, 15fps, 不限体积）。
         fps: 可选帧率覆盖；为 None 时使用 ``profile.gif_fps``。
+        target_size: 可选最终输出画布 ``(width, height)``，由 FFmpeg ``flags=lanczos`` 缩放。
         loop: 循环次数（0 表示无限循环）。
-        dither: GIF 抖动算法（默认 ``"sierra2_4a"``，动漫色彩过渡自然）。
         max_colors: GIF 初始调色板最大颜色数（16~256，默认 256）。
 
     Returns:
@@ -262,32 +261,51 @@ def encode_animated_frames(
         raise ConfigError(f"max_colors 必须在 16~256 范围内，当前值: {max_colors!r}")
 
     norm_frames, pix_fmt = _normalize_frames(frames)
+    src_h, src_w = norm_frames[0].shape[:2]
+    if target_size is not None:
+        base_w, base_h = target_size
+        if base_w < 16 or base_h < 16:
+            raise ConfigError(f"target_size 尺寸过小: {target_size}")
+    else:
+        base_w, base_h = src_w, src_h
+
     target_path = Path(output_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    max_bytes = int(effective_profile.gif_max_size_mb * 1024 * 1024)
+    max_bytes = (
+        int(effective_profile.gif_max_size_mb * 1024 * 1024)
+        if effective_profile.gif_max_size_mb is not None
+        else None
+    )
     fmt = effective_profile.animated_format
 
-    # 体积预算梯度降级阶梯：(scale_factor, fps_factor, colors, webp_quality)
-    attempts: list[tuple[float, float, int, int]] = [
-        (1.00, 1.00, max_colors, 82),
-        (1.00, 1.00, min(max_colors, 128), 68),
-        (0.85, 1.00, min(max_colors, 128), 58),
-        (0.72, 0.80, min(max_colors, 96), 48),
-    ]
+    # 不限体积时仅执行最高画质首遍；显式设定体积预算时支持最多 3 级温和降级
+    if max_bytes is None:
+        attempts: list[tuple[float, float, int, int]] = [(1.00, 1.00, max_colors, 84)]
+    else:
+        attempts = [
+            (1.00, 1.00, max_colors, 84),
+            (1.00, 1.00, min(max_colors, 128), 70),
+            (0.85, 1.00, min(max_colors, 128), 58),
+            (0.72, 0.80, min(max_colors, 96), 48),
+        ]
 
     final_size = 0
     final_frames = norm_frames
     final_fps = base_fps
+    final_w = base_w
+    final_h = base_h
     used_step = 0
 
     for step_idx, (scale_f, fps_f, colors, webp_q) in enumerate(attempts):
-        cur_frames, cur_fps = _resample_and_scale_frames(
+        cur_frames, cur_fps = _resample_frames(
             norm_frames,
-            scale_factor=scale_f,
             fps_factor=fps_f,
             base_fps=base_fps,
         )
+        cur_w = base_w if scale_f >= 0.99 else _even_dim(int(round(base_w * scale_f)))
+        cur_h = base_h if scale_f >= 0.99 else _even_dim(int(round(base_h * scale_f)))
+
         size_bytes = _encode_once(
             ffmpeg_bin,
             cur_frames,
@@ -295,17 +313,20 @@ def encode_animated_frames(
             cur_fps,
             target_path,
             fmt,
+            out_width=cur_w,
+            out_height=cur_h,
             max_colors=colors,
-            dither=dither,
             webp_quality=webp_q,
             loop=loop,
         )
         final_size = size_bytes
         final_frames = cur_frames
         final_fps = cur_fps
+        final_w = cur_w
+        final_h = cur_h
         used_step = step_idx
 
-        if size_bytes <= max_bytes:
+        if max_bytes is None or size_bytes <= max_bytes:
             break
         if step_idx + 1 < len(attempts):
             logger.info(
@@ -316,14 +337,13 @@ def encode_animated_frames(
                 step_idx + 1,
             )
 
-    out_h, out_w = final_frames[0].shape[:2]
     duration_sec = len(final_frames) / max(1e-6, final_fps)
     logger.info(
         "动图导出完成: %s (%s, %dx%d, %.1f fps, %d 帧, %.2f KB, 降级=%d)",
         target_path,
         fmt.value,
-        out_w,
-        out_h,
+        final_w,
+        final_h,
         final_fps,
         len(final_frames),
         final_size / 1024.0,
@@ -332,8 +352,8 @@ def encode_animated_frames(
     return ExportedAnimation(
         path=target_path,
         format=fmt,
-        width=out_w,
-        height=out_h,
+        width=final_w,
+        height=final_h,
         fps=final_fps,
         frame_count=len(final_frames),
         duration_sec=duration_sec,

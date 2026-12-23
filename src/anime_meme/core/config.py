@@ -411,11 +411,11 @@ class MediaExportProfile:
     gif_crop_mode: GifCropMode = GifCropMode.MOTION_PRIORITY_FLEXIBLE_RATIO
     crop_padding_ratio: float = 0.12
     padding_fill_mode: PaddingFillMode = PaddingFillMode.BLUR
-    gif_max_width: int = 480
-    gif_max_height: int = 480
-    gif_fps: int = 12
+    gif_max_width: int = 640
+    gif_max_height: int = 640
+    gif_fps: int = 15
     gif_max_duration_sec: float = 4.0
-    gif_max_size_mb: float = 5.0
+    gif_max_size_mb: float | None = None
 
     def __post_init__(self) -> None:
         self.image_format = _parse_enum(
@@ -480,13 +480,14 @@ class MediaExportProfile:
             min_val=0.2,
             max_val=30.0,
         )
-        self.gif_max_size_mb = _validate_float(
-            self.gif_max_size_mb,
-            "gif_max_size_mb",
-            min_val=0.0,
-            max_val=100.0,
-            inclusive_min=False,
-        )
+        if self.gif_max_size_mb is not None:
+            self.gif_max_size_mb = _validate_float(
+                self.gif_max_size_mb,
+                "gif_max_size_mb",
+                min_val=0.0,
+                max_val=100.0,
+                inclusive_min=False,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 YAML/JSON 的纯字典。"""

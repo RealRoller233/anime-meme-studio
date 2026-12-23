@@ -23,9 +23,9 @@ import numpy as np
 from anime_meme.core.config import AnimatedFormat, AppConfig, GifCropMode
 from anime_meme.core.cropping import (
     CropTargetStrategy,
+    apply_crop,
     compute_motion_envelope,
     plan_dynamic_gif_crop,
-    render_dynamic_crop_frame,
 )
 from anime_meme.core.encoding import encode_animated_frames
 from anime_meme.core.exceptions import ConfigError, ExportError
@@ -316,7 +316,15 @@ def run_gif_pipeline(
             padding_ratio=crop_padding,
             crop_mode=crop_mode,
         )
-        rendered_frames = [render_dynamic_crop_frame(frame, plan) for frame in clip_frames]
+        # 仅在原分辨率上裁剪（保留全清晰度），最终缩放交由 FFmpeg scale=...:flags=lanczos 一步完成
+        cropped_frames = [
+            apply_crop(
+                frame,
+                plan.crop_region,
+                padding_fill_mode=plan.output_canvas.padding_fill_mode,
+            )
+            for frame in clip_frames
+        ]
 
         start_ms = int(round(clip.start_sec * 1000))
         end_ms = int(round(clip.end_sec * 1000))
@@ -324,10 +332,11 @@ def run_gif_pipeline(
         out_path = target_dir / file_name
 
         exported = encode_animated_frames(
-            rendered_frames,
+            cropped_frames,
             out_path,
             profile=exp,
             fps=float(exp.gif_fps),
+            target_size=(plan.output_canvas.width, plan.output_canvas.height),
         )
         exported_items.append(
             ExportedGifCandidate(

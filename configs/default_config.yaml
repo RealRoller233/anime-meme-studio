@@ -51,12 +51,12 @@ export:
   # 严格比例模式下的补边方式：blur | solid | transparent
   padding_fill_mode: blur
 
-  gif_max_width: 480
-  gif_max_height: 480
-  gif_fps: 12
+  gif_max_width: 640
+  gif_max_height: 640
+  gif_fps: 15
   gif_max_duration_sec: 4.0
-  # 动态图文件大小预算上限（MB）
-  gif_max_size_mb: 5.0
+  # 动态图文件大小预算上限（MB），null 表示不限体积、画质优先（需要压进如 5.0 MB 时再填写）
+  gif_max_size_mb: null
 
 # 推理硬件偏好：auto | cpu | cuda | dml | coreml（无独显自动回退 CPU）
 device_preference: auto
