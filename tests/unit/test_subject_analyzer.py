@@ -87,3 +87,57 @@ def test_classify_pure_animal_and_pure_scenery() -> None:
     assert not scenery_only.matches_profile(
         SelectionProfile(subject_categories=(SubjectCategory.HUMAN,))
     )
+
+
+def test_classify_rejects_anthropomorphic_cat_false_positive_as_human() -> None:
+    """模拟《日常》坂本先生等拟人化大眼黑猫：即使轻量检测器误框 face/head，也不应判为 human。"""
+    sakamoto = classify_subject_from_signals(
+        detections=[
+            SubjectDetection(kind="face", confidence=0.58, bbox=_box()),
+            SubjectDetection(kind="head", confidence=0.64, bbox=_box()),
+        ],
+        tags={
+            "cat": 0.96,
+            "black_cat": 0.92,
+            "no_humans": 0.91,
+            "solo": 0.85,
+            "looking_at_viewer": 0.80,
+            "red_scarf": 0.78,
+        },
+    )
+
+    assert sakamoto.primary_category is SubjectCategory.ANIMAL
+    assert sakamoto.matched_categories == (SubjectCategory.ANIMAL,)
+    assert sakamoto.has_front_face is False
+    assert sakamoto.front_face_score == pytest.approx(0.0)
+    assert not sakamoto.matches_profile(
+        SelectionProfile(subject_categories=(SubjectCategory.HUMAN,))
+    )
+    assert sakamoto.matches_profile(
+        SelectionProfile(subject_categories=(SubjectCategory.ANIMAL,))
+    )
+    # 误检框应自动重标为 animal，供 --subjects animal --crop-subject 居中裁剪复用
+    assert len(sakamoto.detections) == 2
+    assert all(det.kind == "animal" for det in sakamoto.detections)
+
+
+def test_classify_preserves_catgirl_and_human_holding_cat() -> None:
+    """验证猫耳娘与少女抱猫（如博士抱坂本）绝不被 no_humans/animal 规则误杀。"""
+    catgirl = classify_subject_from_signals(
+        detections=[SubjectDetection(kind="face", confidence=0.93, bbox=_box())],
+        tags={"1girl": 0.97, "cat_ears": 0.94, "solo": 0.92},
+    )
+    assert catgirl.primary_category is SubjectCategory.HUMAN
+    assert catgirl.matched_categories == (SubjectCategory.HUMAN,)
+    assert catgirl.has_front_face is True
+
+    girl_with_cat = classify_subject_from_signals(
+        detections=[SubjectDetection(kind="face", confidence=0.91, bbox=_box())],
+        tags={"1girl": 0.94, "cat": 0.89, "black_cat": 0.82},
+    )
+    assert girl_with_cat.primary_category is SubjectCategory.HUMAN
+    assert set(girl_with_cat.matched_categories) == {
+        SubjectCategory.HUMAN,
+        SubjectCategory.ANIMAL,
+    }
+    assert girl_with_cat.has_front_face is True

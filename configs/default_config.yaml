@@ -37,6 +37,8 @@ export:
   image_max_width: 1024
   image_max_height: 1024
   image_quality: 92
+  # 静态图可选目标高宽比（如 "1:1"、"4:3"、"3:4"），null 表示保持自然比例
+  image_aspect_ratio: null
 
   # 动态图默认格式：gif（可选 webp | apng）
   animated_format: gif
@@ -44,7 +46,7 @@ export:
   # motion_priority_flexible_ratio（默认，动作完整优先，允许适当偏离固定比例）
   # strict_ratio_with_padding（严格比例 + 边缘补边）
   gif_crop_mode: motion_priority_flexible_ratio
-  # MotionEnvelope -> CropRegion 的留白边距比例（0.0 ~ 0.5）
+  # 主体周围真实原图背景留白比例（0.0 ~ 2.0）
   crop_padding_ratio: 0.12
   # 严格比例模式下的补边方式：blur | solid | transparent
   padding_fill_mode: blur

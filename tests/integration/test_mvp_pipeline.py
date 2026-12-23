@@ -24,6 +24,7 @@ from anime_meme.core.config import (
     SelectionProfile,
     SubjectCategory,
 )
+from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.pipeline import run_mvp_pipeline
 from anime_meme.core.subject import (
     BoundingBox,
@@ -293,3 +294,86 @@ def test_mvp_pipeline_with_subject_analyzer_filters_and_prioritizes_front_face(
     assert first_item["subject"]["primary_subject"] == "human"
     assert first_item["subject"]["has_front_face"] is True
     assert first_item["subject"]["detections"][0]["bbox"]["x1"] == 225.0
+
+
+def test_mvp_pipeline_smart_crop_custom_ratio_and_each_strategy(
+    tmp_path: Path,
+) -> None:
+    """端到端验证自定义高宽比 + 真实原图留白裁剪，以及 each 多人逐一拆单导出。"""
+    video_path = _create_hd_test_video(tmp_path / "crop_e2e.mp4")
+
+    class _TwoPersonAnalyzer:
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            if float(rgb.mean()) > 190.0:
+                return FrameSubjectAnalysis(
+                    primary_category=SubjectCategory.HUMAN,
+                    matched_categories=(SubjectCategory.HUMAN,),
+                    has_front_face=True,
+                    front_face_score=0.95,
+                    detections=(
+                        SubjectDetection(
+                            kind="face",
+                            confidence=0.88,
+                            bbox=BoundingBox(60.0, 90.0, 180.0, 210.0),
+                        ),
+                        SubjectDetection(
+                            kind="face",
+                            confidence=0.95,
+                            bbox=BoundingBox(250.0, 80.0, 410.0, 240.0),
+                        ),
+                    ),
+                )
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.SCENERY,
+                matched_categories=(SubjectCategory.SCENERY,),
+                has_front_face=False,
+                front_face_score=0.0,
+                detections=(),
+            )
+
+    cfg = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subject_categories=(SubjectCategory.HUMAN,),
+        )
+    )
+
+    # 1. 默认单人主角 + 1:1 正方形 + 0.35 真实原图留白
+    out_primary = tmp_path / "crop_primary"
+    rep_primary = run_mvp_pipeline(
+        video_path,
+        config=cfg,
+        output_dir=out_primary,
+        subject_analyzer=_TwoPersonAnalyzer(),
+        crop_config=StaticCropConfig(
+            aspect_ratio="1:1",
+            padding_ratio=0.35,
+            target_strategy=CropTargetStrategy.PRIMARY,
+        ),
+    )
+    assert rep_primary.exported_count >= 1
+    for item in rep_primary.items:
+        assert item.width == item.height
+        assert item.crop_region is not None
+        assert item.crop_region["used_overflow_padding"] is False
+        assert item.crop_region["target_label"] == "primary_p2"
+        with Image.open(item.file_path) as img:
+            assert img.size == (item.width, item.height)
+            assert "crop_box" in img.info
+
+    # 2. EACH 多人逐一拆单：同一帧检出 2 人应导出 2 张独立正方形单人 PNG
+    out_each = tmp_path / "crop_each"
+    rep_each = run_mvp_pipeline(
+        video_path,
+        config=cfg,
+        output_dir=out_each,
+        subject_analyzer=_TwoPersonAnalyzer(),
+        crop_config=StaticCropConfig(
+            aspect_ratio="1:1",
+            padding_ratio=0.25,
+            target_strategy=CropTargetStrategy.EACH,
+        ),
+    )
+    assert rep_each.exported_count >= 2
+    labels = {item.crop_region["target_label"] for item in rep_each.items if item.crop_region}
+    assert {"person_1", "person_2"}.issubset(labels)

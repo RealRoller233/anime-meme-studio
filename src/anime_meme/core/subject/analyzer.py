@@ -22,6 +22,7 @@ from anime_meme.core.subject.models import FrameSubjectAnalysis, SubjectDetectio
 logger = get_logger(__name__)
 
 # Danbooru / WD-Tagger v3 常见主体标签映射集合
+# 注意：排除 solo / portrait / looking_at_viewer / upper_body / face 等动物特写也会命中的中性构图标签
 HUMAN_TAGS: frozenset[str] = frozenset(
     {
         "1girl",
@@ -30,14 +31,15 @@ HUMAN_TAGS: frozenset[str] = frozenset(
         "2boys",
         "3girls",
         "3boys",
+        "4girls",
+        "4boys",
+        "5girls",
+        "5boys",
+        "6+girls",
+        "6+boys",
         "multiple_girls",
         "multiple_boys",
-        "solo",
         "chibi",
-        "portrait",
-        "upper_body",
-        "looking_at_viewer",
-        "face",
         "couple",
         "crowd",
     }
@@ -48,7 +50,15 @@ ANIMAL_TAGS: frozenset[str] = frozenset(
         "animal",
         "animal_focus",
         "cat",
+        "black_cat",
+        "white_cat",
+        "tabby_cat",
+        "calico_cat",
+        "kitten",
+        "feline",
         "dog",
+        "puppy",
+        "canine",
         "bird",
         "fox",
         "wolf",
@@ -152,21 +162,61 @@ def classify_subject_from_signals(
         default=0.0,
     )
     scenery_tag_score = max(
-        (float(score) for name, score in tags.items() if name in SCENERY_TAGS),
+        (
+            float(score)
+            for name, score in tags.items()
+            if name in SCENERY_TAGS and name != "no_humans"
+        ),
         default=0.0,
     )
     no_humans_score = float(tags.get("no_humans", 0.0))
     animal_focus_score = float(tags.get("animal_focus", 0.0))
 
-    has_human = has_head_or_face or (
-        human_tag_score >= 0.45 and no_humans_score < 0.70
-    )
     has_animal = len(animal_boxes) > 0 or animal_tag_score >= 0.45
 
-    # 风景判定：明确无人物（no_humans 或未检出人头/正脸且存在风景标签，或者仅跑人脸模型且完全无人）
+    # 当多标签模型强烈判定无人类或纯动物主导（如拟人化大眼黑猫）时，否决轻量检测器的误检人脸/人头框
+    strong_no_humans = bool(tags) and no_humans_score >= 0.65 and human_tag_score < 0.35
+    pure_animal_override = (
+        bool(tags)
+        and animal_tag_score >= 0.60
+        and no_humans_score >= 0.45
+        and human_tag_score < 0.30
+    )
+    veto_human = strong_no_humans or pure_animal_override
+
+    resolved_detections: list[SubjectDetection] = list(detections)
+    if veto_human:
+        has_human = False
+        has_front_face = False
+        front_face_score = 0.0
+        if has_animal:
+            # 将拟人化动物的误检 face/head 框降级重标为 animal，供 --subjects animal 居中裁剪复用
+            resolved_detections = [
+                SubjectDetection(
+                    kind="animal",
+                    confidence=det.confidence,
+                    bbox=det.bbox,
+                    character_id=det.character_id,
+                )
+                if det.kind in ("face", "head")
+                else det
+                for det in detections
+            ]
+        else:
+            resolved_detections = [
+                det for det in detections if det.kind not in ("face", "head")
+            ]
+    else:
+        has_human = has_head_or_face or (
+            human_tag_score >= 0.45 and no_humans_score < 0.70
+        )
+
+    # 风景判定：
+    # - 无动物时：明确风景标签或高置信度 no_humans 可判为风景；
+    # - 已有动物时（如猫咪特写自带 no_humans）：仅在同时命中明确风景标签（如 sky/landscape/scenery）时记为次标签
     if tags:
         has_scenery = (not has_human) and (
-            no_humans_score >= 0.50 or scenery_tag_score >= 0.45
+            scenery_tag_score >= 0.45 or (not has_animal and no_humans_score >= 0.50)
         )
     else:
         # 仅运行人脸/人头检测器（未加载标签器）时，完全无人脸与人头视作潜在非人物/风景画面
@@ -208,7 +258,7 @@ def classify_subject_from_signals(
         matched_categories=tuple(matched),
         has_front_face=has_front_face,
         front_face_score=front_face_score,
-        detections=tuple(detections),
+        detections=tuple(resolved_detections),
         top_tags=sorted_tags,
     )
 
