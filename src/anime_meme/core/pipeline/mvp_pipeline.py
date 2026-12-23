@@ -20,6 +20,8 @@ from anime_meme.core.encoding.image_encoder import save_static_image
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.pipeline.models import ExportedCandidate, MvpPipelineReport
+from anime_meme.core.subject.analyzer import SubjectAnalyzerProtocol
+from anime_meme.core.subject.models import FrameSubjectAnalysis
 from anime_meme.core.video.reader import iter_frames_at_timestamps, probe_video
 from anime_meme.core.video.scene_detector import detect_scenes
 from anime_meme.core.vision.models import SamplingConfig
@@ -61,17 +63,20 @@ def run_mvp_pipeline(
     config: AppConfig | None = None,
     output_dir: str | Path | None = None,
     sampling_config: SamplingConfig | None = None,
+    subject_analyzer: SubjectAnalyzerProtocol | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
 ) -> MvpPipelineReport:
-    """执行零 AI MVP 端到端静态表情包提取流程。
+    """执行端到端静态表情包提取流程（支持可选 ONNX 主体识别与正脸优先）。
 
     Args:
         video_path: 输入本地视频路径。
         config: 可选 ``AppConfig`` 总配置；为 None 时采用默认配置。
         output_dir: 可选导出目录路径（优先级高于 ``config.output_dir``）。
         sampling_config: 可选自定义抽帧阈值配置；为 None 时联动 ``config.selection.analysis_preset``。
-        max_exports: 可选最大导出张数上限（正整数）；达到上限即停止扫描以节省时间。
+        subject_analyzer: 可选主体分析器（如 ``OnnxSubjectAnalyzer``）；仅对通过质检与去重
+            的少量候选帧执行，严禁逐帧调用。
+        max_exports: 可选最大导出张数上限（正整数）；达到上限即停止或按正脸优先级截断。
         write_manifest: 是否在输出目录生成 ``manifest.json`` 清单文件，默认 True。
 
     Returns:
@@ -151,61 +156,130 @@ def run_mvp_pipeline(
                 phash_hex=dedup_res.fingerprint.phash_hex,
             )
         )
-        if max_exports is not None and len(pending_exports) >= max_exports:
+        if (
+            subject_analyzer is None
+            and max_exports is not None
+            and len(pending_exports) >= max_exports
+        ):
             logger.info("已达到 max_exports=%d 上限，提前结束初筛扫描。", max_exports)
             break
 
-    # 5. 第二阶段：按升序时间戳回取原分辨率帧并编码导出
+    # 5. 第二阶段：按升序时间戳回取原分辨率帧（可选跑 AI 主体筛选 + 正脸优先）并编码导出
     exported_items: list[ExportedCandidate] = []
+    subject_filtered_count = 0
     safe_stem = _sanitize_stem(metadata.path.stem)
     file_ext = _FORMAT_EXTENSIONS[effective_config.export.image_format]
+
+    def _export_one(
+        pending: _PendingExportMeta,
+        hq_rgb: object,
+        analysis: FrameSubjectAnalysis | None,
+    ) -> ExportedCandidate:
+        ts_ms = int(round(pending.timestamp_sec * 1000))
+        file_name = (
+            f"{safe_stem}_s{pending.scene_index:03d}"
+            f"_t{ts_ms:07d}_f{pending.frame_index:06d}.{file_ext}"
+        )
+        file_path = target_dir / file_name
+        png_metadata = {
+            "generator": "anime-meme-studio",
+            "source_video": metadata.path.name,
+            "scene_index": str(pending.scene_index),
+            "frame_index": str(pending.frame_index),
+            "timestamp_sec": f"{pending.timestamp_sec:.4f}",
+            "sample_reason": pending.sample_reason,
+            "sharpness": f"{pending.sharpness:.2f}",
+            "phash": pending.phash_hex,
+            "sha256": pending.sha256,
+        }
+        if analysis is not None:
+            if analysis.primary_category is not None:
+                png_metadata["primary_subject"] = analysis.primary_category.value
+            png_metadata["has_front_face"] = "true" if analysis.has_front_face else "false"
+
+        saved = save_static_image(
+            hq_rgb,  # type: ignore[arg-type]
+            file_path,
+            profile=effective_config.export,
+            metadata=png_metadata,
+        )
+        return ExportedCandidate(
+            file_name=file_name,
+            file_path=saved.path,
+            scene_index=pending.scene_index,
+            frame_index=pending.frame_index,
+            timestamp_sec=pending.timestamp_sec,
+            sample_reason=pending.sample_reason,
+            sharpness=pending.sharpness,
+            motion_score=pending.motion_score,
+            sha256=pending.sha256,
+            phash_hex=pending.phash_hex,
+            format=saved.format.value,
+            width=saved.width,
+            height=saved.height,
+            file_size_bytes=saved.file_size_bytes,
+            primary_subject=(
+                analysis.primary_category.value
+                if analysis is not None and analysis.primary_category is not None
+                else None
+            ),
+            matched_subjects=(
+                tuple(cat.value for cat in analysis.matched_categories)
+                if analysis is not None
+                else ()
+            ),
+            has_front_face=analysis.has_front_face if analysis is not None else False,
+            front_face_score=analysis.front_face_score if analysis is not None else 0.0,
+            detections=(
+                tuple(det.to_dict() for det in analysis.detections)
+                if analysis is not None
+                else ()
+            ),
+            top_tags=analysis.top_tags if analysis is not None else (),
+        )
 
     if pending_exports:
         target_timestamps = [item.timestamp_sec for item in pending_exports]
         hq_frames = iter_frames_at_timestamps(metadata.path, target_timestamps)
 
-        for pending, hq_frame in zip(pending_exports, hq_frames):
-            ts_ms = int(round(pending.timestamp_sec * 1000))
-            file_name = (
-                f"{safe_stem}_s{pending.scene_index:03d}"
-                f"_t{ts_ms:07d}_f{pending.frame_index:06d}.{file_ext}"
-            )
-            file_path = target_dir / file_name
-            png_metadata = {
-                "generator": "anime-meme-studio",
-                "source_video": metadata.path.name,
-                "scene_index": str(pending.scene_index),
-                "frame_index": str(pending.frame_index),
-                "timestamp_sec": f"{pending.timestamp_sec:.4f}",
-                "sample_reason": pending.sample_reason,
-                "sharpness": f"{pending.sharpness:.2f}",
-                "phash": pending.phash_hex,
-                "sha256": pending.sha256,
-            }
-            saved = save_static_image(
-                hq_frame.rgb,
-                file_path,
-                profile=effective_config.export,
-                metadata=png_metadata,
-            )
-            exported_items.append(
-                ExportedCandidate(
-                    file_name=file_name,
-                    file_path=saved.path,
-                    scene_index=pending.scene_index,
-                    frame_index=pending.frame_index,
-                    timestamp_sec=pending.timestamp_sec,
-                    sample_reason=pending.sample_reason,
-                    sharpness=pending.sharpness,
-                    motion_score=pending.motion_score,
-                    sha256=pending.sha256,
-                    phash_hex=pending.phash_hex,
-                    format=saved.format.value,
-                    width=saved.width,
-                    height=saved.height,
-                    file_size_bytes=saved.file_size_bytes,
+        if subject_analyzer is None:
+            for pending, hq_frame in zip(pending_exports, hq_frames):
+                exported_items.append(_export_one(pending, hq_frame.rgb, None))
+        elif max_exports is None:
+            # 无需按上限重排时：流式边做 AI 主体过滤边落盘，零图像数组累积
+            for pending, hq_frame in zip(pending_exports, hq_frames):
+                analysis = subject_analyzer.analyze(hq_frame.rgb)
+                if not analysis.matches_profile(effective_config.selection):
+                    subject_filtered_count += 1
+                    continue
+                exported_items.append(_export_one(pending, hq_frame.rgb, analysis))
+        else:
+            # 启用 AI 且设有 max_exports 时：仅缓存轻量元数据，优先保留清晰正脸与高清晰帧
+            matched_records: list[tuple[_PendingExportMeta, FrameSubjectAnalysis]] = []
+            for pending, hq_frame in zip(pending_exports, hq_frames):
+                analysis = subject_analyzer.analyze(hq_frame.rgb)
+                if not analysis.matches_profile(effective_config.selection):
+                    subject_filtered_count += 1
+                    continue
+                matched_records.append((pending, analysis))
+
+            if len(matched_records) > max_exports:
+                matched_records.sort(
+                    key=lambda pair: (
+                        1 if pair[1].has_front_face else 0,
+                        pair[1].front_face_score,
+                        pair[0].sharpness,
+                    ),
+                    reverse=True,
                 )
-            )
+                matched_records = matched_records[:max_exports]
+                matched_records.sort(key=lambda pair: pair[0].timestamp_sec)
+
+            if matched_records:
+                final_timestamps = [pair[0].timestamp_sec for pair in matched_records]
+                final_frames = iter_frames_at_timestamps(metadata.path, final_timestamps)
+                for (pending, analysis), hq_frame in zip(matched_records, final_frames):
+                    exported_items.append(_export_one(pending, hq_frame.rgb, analysis))
 
     manifest_path: Path | None = (target_dir / "manifest.json") if write_manifest else None
     report = MvpPipelineReport(
@@ -221,6 +295,7 @@ def run_mvp_pipeline(
         dedup_dropped_count=dedup_dropped_count,
         exported_count=len(exported_items),
         items=tuple(exported_items),
+        subject_filtered_count=subject_filtered_count,
     )
 
     if manifest_path is not None:

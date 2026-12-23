@@ -12,13 +12,21 @@ dependencies = [
     "Pillow>=11.2",
     "PyYAML>=6.0",
     "av>=13.0",
+    "huggingface-hub>=0.25",
     "numpy>=1.26",
+    "onnxruntime>=1.19",
     "scenedetect>=0.6.4",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+]
+cuda = [
+    "onnxruntime-gpu>=1.19",
+]
+directml = [
+    "onnxruntime-directml>=1.19",
 ]
 
 [project.scripts]
