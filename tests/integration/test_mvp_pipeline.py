@@ -22,8 +22,14 @@ from anime_meme.core.config import (
     ImageFormat,
     MediaExportProfile,
     SelectionProfile,
+    SubjectCategory,
 )
 from anime_meme.core.pipeline import run_mvp_pipeline
+from anime_meme.core.subject import (
+    BoundingBox,
+    FrameSubjectAnalysis,
+    SubjectDetection,
+)
 
 
 def _draw_scene_a_static(width: int, height: int) -> np.ndarray:
@@ -210,3 +216,80 @@ def test_cli_env_and_extract_commands(
     assert code_missing == 1
     err_text = capsys.readouterr().err
     assert "错误" in err_text
+
+    # 4. models list --json 应正常列出全部内置模型状态
+    code_models = cli_main(["models", "list", "--models-dir", str(tmp_path / "m"), "--json"])
+    assert code_models == 0
+    models_payload = json.loads(capsys.readouterr().out)
+    assert len(models_payload) >= 3
+    assert any(item["key"] == "anime_face" for item in models_payload)
+
+
+def test_mvp_pipeline_with_subject_analyzer_filters_and_prioritizes_front_face(
+    tmp_path: Path,
+) -> None:
+    """注入离线 Mock 主体分析器，验证主体多选过滤、正脸优先与 manifest 边界框输出。"""
+    video_path = _create_hd_test_video(tmp_path / "ai_subject.mp4")
+    out_dir = tmp_path / "ai_out"
+
+    class _MockSubjectAnalyzer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            self.calls += 1
+            # 浅色背景（静止镜头 scene_a）模拟“人物清晰正脸”；深色/其他镜头模拟“纯风景”
+            mean_brightness = float(rgb.mean())
+            if mean_brightness > 190.0:
+                return FrameSubjectAnalysis(
+                    primary_category=SubjectCategory.HUMAN,
+                    matched_categories=(SubjectCategory.HUMAN,),
+                    has_front_face=True,
+                    front_face_score=0.94,
+                    detections=(
+                        SubjectDetection(
+                            kind="face",
+                            confidence=0.94,
+                            bbox=BoundingBox(x1=225.0, y1=85.0, x2=415.0, y2=275.0),
+                        ),
+                    ),
+                    top_tags=(("1girl", 0.96), ("looking_at_viewer", 0.88)),
+                )
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.SCENERY,
+                matched_categories=(SubjectCategory.SCENERY,),
+                has_front_face=False,
+                front_face_score=0.0,
+                detections=(),
+                top_tags=(("scenery", 0.92), ("no_humans", 0.95)),
+            )
+
+    analyzer = _MockSubjectAnalyzer()
+    config = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subject_categories=(SubjectCategory.HUMAN,),
+        )
+    )
+
+    report = run_mvp_pipeline(
+        video_path,
+        config=config,
+        output_dir=out_dir,
+        subject_analyzer=analyzer,
+    )
+
+    assert analyzer.calls >= 2
+    assert report.subject_filtered_count >= 1
+    assert report.exported_count >= 1
+    assert all(item.primary_subject == "human" for item in report.items)
+    assert all(item.has_front_face is True for item in report.items)
+    assert all(len(item.detections) == 1 for item in report.items)
+
+    assert report.manifest_path is not None
+    manifest = json.loads(report.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["stats"]["subject_filtered_count"] == report.subject_filtered_count
+    first_item = manifest["items"][0]
+    assert first_item["subject"]["primary_subject"] == "human"
+    assert first_item["subject"]["has_front_face"] is True
+    assert first_item["subject"]["detections"][0]["bbox"]["x1"] == 225.0

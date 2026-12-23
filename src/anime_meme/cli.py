@@ -1,7 +1,8 @@
-"""Anime Meme Studio 命令行入口（Phase 2 零 AI MVP CLI）。
+"""Anime Meme Studio 命令行入口（支持零 AI MVP 与 Phase 3A ONNX 主体识别）。
 
 基于 Python 标准库 ``argparse`` 提供轻量跨平台子命令：
 - ``anime-meme env``：探测当前 Python / OS / FFmpeg / ONNX Runtime 环境；
+- ``anime-meme models list|download``：查看或按需下载开源 ONNX 动漫视觉模型；
 - ``anime-meme extract <video>``：执行端到端静态表情包提取并生成 manifest.json。
 """
 
@@ -14,16 +15,37 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from anime_meme import __version__
+from anime_meme.core.anime_ai import BUILTIN_MODELS, ModelManager
 from anime_meme.core.config import (
     AnalysisPreset,
     AppConfig,
+    DevicePreference,
     ImageFormat,
+    SubjectCategory,
 )
 from anime_meme.core.env_check import check_environment
-from anime_meme.core.exceptions import AnimeMemeError
+from anime_meme.core.exceptions import AnimeMemeError, ConfigError
 from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_mvp_pipeline
+from anime_meme.core.subject import OnnxSubjectAnalyzer
 from anime_meme.core.vision.models import SamplingConfig
+
+
+def _parse_subjects_arg(raw: str) -> tuple[SubjectCategory, ...]:
+    """解析逗号分隔的主体类别参数（如 ``human,animal`` 或 ``all``）。"""
+    parts = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise ConfigError("--subjects 至少需要指定一个类别（human / animal / scenery / all）")
+    categories: list[SubjectCategory] = []
+    for part in parts:
+        try:
+            cat = SubjectCategory(part)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in SubjectCategory)
+            raise ConfigError(f"不支持的主体类别 {part!r}，可选值: {valid}") from exc
+        if cat not in categories:
+            categories.append(cat)
+    return tuple(categories)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,10 +79,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="日志级别（DEBUG/INFO/WARNING/ERROR），默认 WARNING",
     )
 
-    # 子命令 2：extract
+    # 子命令 2：models
+    models_parser = subparsers.add_parser(
+        "models",
+        help="查看或按需下载开源 ONNX 动漫视觉模型到本地 models/ 目录",
+    )
+    models_subparsers = models_parser.add_subparsers(dest="models_command", required=True)
+
+    models_list_parser = models_subparsers.add_parser(
+        "list",
+        help="列出所有内置模型清单、开源协议、预估大小与本地下载状态",
+    )
+    models_list_parser.add_argument(
+        "--models-dir",
+        default="models",
+        help="本地模型根目录（默认 models）",
+    )
+    models_list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出模型状态列表",
+    )
+
+    models_dl_parser = models_subparsers.add_parser(
+        "download",
+        help="显式下载指定模型或全部模型到本地 models/ 目录",
+    )
+    models_dl_parser.add_argument(
+        "--model",
+        choices=[*BUILTIN_MODELS.keys(), "all"],
+        default="all",
+        help="要下载的模型标识（默认 all，可选 anime_face / anime_head / wd_vit_tagger_v3）",
+    )
+    models_dl_parser.add_argument(
+        "--models-dir",
+        default="models",
+        help="本地模型保存根目录（默认 models）",
+    )
+    models_dl_parser.add_argument(
+        "--mirror",
+        default=None,
+        help="可选 HuggingFace 镜像站地址（如 https://hf-mirror.com）",
+    )
+    models_dl_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="即使本地已存在也重新下载覆盖",
+    )
+    models_dl_parser.add_argument(
+        "--log-level",
+        default="INFO",
+        help="日志级别，默认 INFO",
+    )
+
+    # 子命令 3：extract
     extract_parser = subparsers.add_parser(
         "extract",
-        help="从本地视频自动提取去重后的静态表情包（零 AI MVP 闭环）",
+        help="从本地视频自动提取去重后的静态表情包（支持零 AI 与 ONNX 主体筛选）",
     )
     extract_parser.add_argument(
         "video",
@@ -122,6 +197,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="覆盖局部变化区（转头/表情）峰值补采阈值（0.0 ~ 1.0，越小越灵敏）",
     )
     extract_parser.add_argument(
+        "--use-ai",
+        action="store_true",
+        help="启用本地 ONNX 动漫主体识别与人物正脸优先（需先运行 anime-meme models download）",
+    )
+    extract_parser.add_argument(
+        "--subjects",
+        default=None,
+        help="多选素材主体类别（逗号分隔：human,animal,scenery 或 all；指定后自动启用 AI 筛选）",
+    )
+    extract_parser.add_argument(
+        "--models-dir",
+        default="models",
+        help="本地 ONNX 模型目录（默认 models）",
+    )
+    extract_parser.add_argument(
+        "--device",
+        choices=[item.value for item in DevicePreference],
+        default=None,
+        help="ONNX 推理设备偏好（auto / cpu / cuda / dml / coreml）",
+    )
+    extract_parser.add_argument(
         "--max-export",
         type=int,
         default=None,
@@ -152,13 +248,59 @@ def _handle_env(args: argparse.Namespace) -> int:
         print(f"  - Python 版本      : {info['python_version']}")
         print(f"  - 操作系统         : {info['platform_system']}")
         print(f"  - FFmpeg 可用      : {'是' if info['ffmpeg_available'] else '否'}")
-        providers = ", ".join(info["onnxruntime_providers"]) or "未安装（待后续阶段接入）"
+        providers = ", ".join(info["onnxruntime_providers"]) or "未安装"
         print(f"  - ONNX 推理后端    : {providers}")
     return 0
 
 
+def _handle_models(args: argparse.Namespace) -> int:
+    """执行 models list / download 子命令。"""
+    manager = ModelManager(models_dir=args.models_dir)
+    if args.models_command == "list":
+        statuses = manager.list_statuses()
+        if args.json:
+            payload = [
+                {
+                    "key": st.spec.key,
+                    "display_name": st.spec.display_name,
+                    "license": st.spec.license_name,
+                    "repo_id": st.spec.repo_id,
+                    "approx_size_mb": st.spec.approx_size_mb,
+                    "installed": st.installed,
+                    "missing_files": list(st.missing_files),
+                    "local_dir": str(st.local_dir),
+                }
+                for st in statuses
+            ]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"内置 ONNX 模型清单（本地目录: {manager.models_dir}）：")
+            for st in statuses:
+                flag = "已就绪" if st.installed else "未下载"
+                print(
+                    f"  - [{flag}] {st.spec.key:<18} | {st.spec.license_name:<10} | "
+                    f"约 {st.spec.approx_size_mb:>3} MB | {st.spec.display_name}"
+                )
+                print(f"      用途: {st.spec.description}")
+        return 0
+
+    if args.models_command == "download":
+        setup_logging(level=args.log_level)
+        targets = list(BUILTIN_MODELS.keys()) if args.model == "all" else [args.model]
+        for key in targets:
+            paths = manager.download_model(
+                key,
+                endpoint=args.mirror,
+                force=args.force,
+            )
+            print(f"[完成] {key}: {', '.join(str(p) for p in paths)}")
+        return 0
+
+    raise ConfigError(f"未知 models 子命令: {args.models_command}")
+
+
 def _handle_extract(args: argparse.Namespace) -> int:
-    """执行 extract 零 AI 静态表情包提取子命令。"""
+    """执行 extract 静态表情包提取子命令（支持可选 ONNX 主体识别）。"""
     config = AppConfig.from_yaml(args.config) if args.config else AppConfig()
 
     selection_updates: dict[str, object] = {}
@@ -170,6 +312,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["end_sec"] = args.end
     if args.dedup_threshold is not None:
         selection_updates["dedup_threshold"] = args.dedup_threshold
+    if args.subjects is not None:
+        selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
 
     if selection_updates:
         config = replace(
@@ -182,6 +326,9 @@ def _handle_extract(args: argparse.Namespace) -> int:
             config,
             export=replace(config.export, image_format=ImageFormat(args.image_format)),
         )
+
+    if args.device is not None:
+        config = replace(config, device_preference=DevicePreference(args.device))
 
     sampling_config: SamplingConfig | None = None
     if args.static_interval is not None or args.local_motion_threshold is not None:
@@ -200,20 +347,47 @@ def _handle_extract(args: argparse.Namespace) -> int:
     effective_log_level = args.log_level if args.log_level is not None else config.log_level
     setup_logging(level=effective_log_level)
 
+    subject_analyzer = None
+    ai_enabled = bool(args.use_ai or args.subjects is not None)
+    if ai_enabled:
+        resolved_subjects = set(config.selection.resolved_subject_categories)
+        require_tagger = (
+            SubjectCategory.ANIMAL in resolved_subjects
+            or SubjectCategory.SCENERY in resolved_subjects
+        )
+        manager = ModelManager(models_dir=args.models_dir)
+        subject_analyzer = OnnxSubjectAnalyzer.from_model_manager(
+            manager,
+            device_preference=config.device_preference,
+            require_tagger=require_tagger,
+        )
+
     report = run_mvp_pipeline(
         args.video,
         config=config,
         output_dir=args.output_dir,
         sampling_config=sampling_config,
+        subject_analyzer=subject_analyzer,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
 
     print("提取完成：")
     print(f"  - 来源视频 : {report.source_video}")
-    print(f"  - 原片规格 : {report.video_width}x{report.video_height} @ {report.video_fps:.2f} fps ({report.video_duration_sec:.2f}s)")
+    print(
+        f"  - 原片规格 : {report.video_width}x{report.video_height} "
+        f"@ {report.video_fps:.2f} fps ({report.video_duration_sec:.2f}s)"
+    )
     print(f"  - 镜头数量 : {report.scene_count}")
-    print(f"  - 初筛候选 : {report.sampled_count} 帧（粗去重拦截 {report.dedup_dropped_count} 帧）")
+    print(
+        f"  - 初筛候选 : {report.sampled_count} 帧（粗去重拦截 {report.dedup_dropped_count} 帧"
+        + (
+            f"，AI 主体筛选过滤 {report.subject_filtered_count} 帧"
+            if ai_enabled
+            else ""
+        )
+        + "）"
+    )
     print(f"  - 导出数量 : {report.exported_count} 张")
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
@@ -229,6 +403,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "env":
             return _handle_env(args)
+        if args.command == "models":
+            return _handle_models(args)
         if args.command == "extract":
             return _handle_extract(args)
         parser.error(f"未知子命令: {args.command}")

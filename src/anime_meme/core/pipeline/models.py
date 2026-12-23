@@ -46,10 +46,16 @@ class ExportedCandidate:
     width: int
     height: int
     file_size_bytes: int
+    primary_subject: str | None = None
+    matched_subjects: tuple[str, ...] = ()
+    has_front_face: bool = False
+    front_face_score: float = 0.0
+    detections: tuple[dict[str, Any], ...] = ()
+    top_tags: tuple[tuple[str, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 manifest.json 的字典。"""
-        return {
+        data: dict[str, Any] = {
             "file_name": self.file_name,
             "file_path": str(self.file_path),
             "scene_index": self.scene_index,
@@ -65,6 +71,21 @@ class ExportedCandidate:
             "height": self.height,
             "file_size_bytes": self.file_size_bytes,
         }
+        if (
+            self.primary_subject is not None
+            or self.matched_subjects
+            or self.detections
+            or self.top_tags
+        ):
+            data["subject"] = {
+                "primary_subject": self.primary_subject,
+                "matched_subjects": list(self.matched_subjects),
+                "has_front_face": self.has_front_face,
+                "front_face_score": round(self.front_face_score, 4),
+                "detections": list(self.detections),
+                "top_tags": [[name, round(score, 4)] for name, score in self.top_tags],
+            }
+        return data
 
 
 @dataclass(frozen=True)
@@ -98,6 +119,7 @@ class MvpPipelineReport:
     dedup_dropped_count: int
     exported_count: int
     items: tuple[ExportedCandidate, ...]
+    subject_filtered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """转换为完整可序列化的字典结构。"""
@@ -115,6 +137,7 @@ class MvpPipelineReport:
                 "scene_count": self.scene_count,
                 "sampled_count": self.sampled_count,
                 "dedup_dropped_count": self.dedup_dropped_count,
+                "subject_filtered_count": self.subject_filtered_count,
                 "exported_count": self.exported_count,
             },
             "items": [item.to_dict() for item in self.items],
