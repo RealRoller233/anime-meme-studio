@@ -125,3 +125,32 @@ def test_extract_motion_hotspot_ignores_pure_fade() -> None:
 
     hot = extract_motion_hotspot_box(img, faded)
     assert hot is None
+
+
+def test_motion_envelope_auto_merges_human_and_animal_interaction() -> None:
+    """同一镜头内同时检测到人物与动物时，PRIMARY 默认自动合框保护互动场景。"""
+    base = np.full((360, 640, 3), (225, 232, 240), dtype=np.uint8)
+    frames = [base.copy(), base.copy(), base.copy()]
+    detections = [
+        [
+            SubjectDetection(
+                kind="head",
+                confidence=0.95,
+                bbox=BoundingBox(90.0, 100.0, 200.0, 210.0),
+            ),
+            SubjectDetection(
+                kind="animal",
+                confidence=0.88,
+                bbox=BoundingBox(420.0, 180.0, 530.0, 280.0),
+            ),
+        ]
+        for _ in frames
+    ]
+
+    envelope = compute_motion_envelope(frames, frame_detections=detections)
+    assert envelope.subject_box is not None
+    # 必须同时把左侧人物与右侧动物完整包在同一个包络框中
+    assert envelope.subject_box.x1 <= 95.0
+    assert envelope.subject_box.x2 >= 525.0
+    assert envelope.bbox.x1 <= 95.0
+    assert envelope.bbox.x2 >= 525.0

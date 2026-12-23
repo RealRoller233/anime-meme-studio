@@ -391,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     gif_parser.add_argument(
         "--subjects",
         default=None,
-        help="多选素材主体类别（逗号分隔：human,animal,scenery 或 all；指定后自动启用 AI）",
+        help="可选高级主体覆盖（默认统一筛选 human,animal 人物与动物；如需纯风景或全部可传 scenery / all，指定后自动启用 AI）",
     )
     gif_parser.add_argument(
         "--models-dir",
@@ -501,6 +501,12 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["dedup_threshold"] = args.dedup_threshold
     if args.subjects is not None:
         selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
+    elif args.config is None:
+        # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
+        selection_updates["subject_categories"] = (
+            SubjectCategory.HUMAN,
+            SubjectCategory.ANIMAL,
+        )
 
     if selection_updates:
         config = replace(
@@ -630,6 +636,12 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         selection_updates["end_sec"] = args.end
     if args.subjects is not None:
         selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
+    elif args.config is None:
+        # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
+        selection_updates["subject_categories"] = (
+            SubjectCategory.HUMAN,
+            SubjectCategory.ANIMAL,
+        )
     if selection_updates:
         config = replace(
             config,

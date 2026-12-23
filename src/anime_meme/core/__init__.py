@@ -115,8 +115,10 @@ from anime_meme.core.vision import (
     compute_frame_motion,
     compute_local_motion,
     evaluate_frame_quality,
+    is_hard_cut,
     iter_adaptive_frames,
     select_action_clips,
+    split_frames_on_hard_cuts,
     to_eval_gray,
 )
 
@@ -202,6 +204,7 @@ __all__ = [
     "get_logger",
     "get_model_spec",
     "group_subject_entities",
+    "is_hard_cut",
     "iter_adaptive_frames",
     "iter_frames_at_timestamps",
     "iter_video_frames",
@@ -221,6 +224,7 @@ __all__ = [
     "save_static_image",
     "select_action_clips",
     "setup_logging",
+    "split_frames_on_hard_cuts",
     "to_eval_gray",
     "unletterbox_boxes",
 ]

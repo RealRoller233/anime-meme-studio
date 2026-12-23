@@ -177,3 +177,67 @@ def test_cli_extract_gif_single_clip_strict_ratio(
         assert loaded.size[0] == loaded.size[1]
         assert loaded.size[0] <= 240
         assert getattr(loaded, "n_frames", 1) >= 6
+
+
+def _create_two_reverse_shots_video(
+    output_path: Path,
+    *,
+    width: int = 320,
+    height: int = 180,
+    fps: int = 10,
+) -> Path:
+    """合成 4 秒含同背景正反打硬切（t=2.0s）的测试视频，验证绝不把两个镜头包进同一 GIF。"""
+    with av.open(str(output_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        codec_ctx = getattr(stream, "cctx", stream.codec_context)
+        codec_ctx.width = width
+        codec_ctx.height = height
+        codec_ctx.pix_fmt = "yuv420p"
+
+        for idx in range(fps * 4):
+            img = np.full((height, width, 3), (225, 232, 240), dtype=np.uint8)
+            if idx < fps * 2:
+                # 前 2 秒：镜头 A（左蓝衣人挥手）
+                cv2.rectangle(img, (20, 90), (120, 180), (35, 65, 150), thickness=-1)
+                cv2.circle(img, (70, 65), 32, (248, 220, 200), thickness=-1)
+                shift = int(round(np.sin(idx * 0.7) * 18))
+                cv2.line(img, (110, 120), (150 + shift, 95), (248, 220, 200), thickness=8)
+            else:
+                # 后 2 秒：镜头 B（左大绿黑板 + 右红衣人挥手）
+                cv2.rectangle(img, (8, 15), (168, 130), (35, 88, 62), thickness=-1)
+                cv2.rectangle(img, (195, 88), (305, 180), (185, 55, 70), thickness=-1)
+                cv2.circle(img, (250, 62), 34, (250, 225, 208), thickness=-1)
+                shift = int(round(np.sin(idx * 0.7) * 18))
+                cv2.line(img, (210, 120), (175 + shift, 100), (250, 225, 208), thickness=8)
+
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        for packet in stream.encode():
+            container.mux(packet)
+
+    return output_path
+
+
+def test_gif_pipeline_never_mixes_two_reverse_shots_into_one_gif(tmp_path: Path) -> None:
+    """端到端验证同背景正反打两镜头必须拆成各自纯净的 GIF，绝不跨 t=2.0s 切点串场。"""
+    video_path = _create_two_reverse_shots_video(tmp_path / "reverse_shot.mp4")
+    out_dir = tmp_path / "reverse_out"
+
+    cfg = AppConfig(
+        export=MediaExportProfile(
+            animated_format=AnimatedFormat.GIF,
+            gif_fps=10,
+            gif_max_duration_sec=4.0,
+            gif_max_size_mb=None,
+        )
+    )
+    report = run_gif_pipeline(video_path, config=cfg, output_dir=out_dir)
+
+    assert report.exported_count == 2
+    first, second = report.items[0], report.items[1]
+    # 第一张 GIF 严格落在镜头 A（t < 2.0s），第二张严格落在镜头 B（t >= 2.0s）
+    assert first.end_sec <= 2.15
+    assert second.start_sec >= 1.90
+    assert first.start_sec < second.start_sec

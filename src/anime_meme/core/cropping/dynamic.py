@@ -202,17 +202,23 @@ def extract_motion_hotspot_box(
     )
 
 
+_HUMAN_ENTITY_KINDS: frozenset[str] = frozenset({"face_head", "face", "head", "person"})
+_ANIMAL_ENTITY_KINDS: frozenset[str] = frozenset({"animal"})
+
+
 def compute_motion_envelope(
     frames_rgb: Sequence[np.ndarray],
     *,
     frame_detections: Sequence[Sequence[SubjectDetection]] | None = None,
     target_strategy: CropTargetStrategy = CropTargetStrategy.PRIMARY,
     target_index: int = 1,
+    auto_merge_interactive: bool = True,
 ) -> MotionEnvelope:
     """计算整段动图全时段的第 1 层最大运动包络框 ``MotionEnvelope``。
 
     结合主体检测轨迹并集与去全局平移运动热区并集，确保人物挥手/甩头/跳跃等
-    大幅肢体动作完整落入包络框内。
+    大幅肢体动作完整落入包络框内；若片段内同时检测到人物与动物（人宠互动场景），
+    在 ``auto_merge_interactive=True`` 下自动升级为联合包络框，不把同一互动场景拆裂。
     """
     if not frames_rgb:
         raise ConfigError("compute_motion_envelope 至少需要 1 帧图像")
@@ -223,11 +229,23 @@ def compute_motion_envelope(
     # 1. 收集全时段选定主体的边界框并集
     subject_boxes: list[BoundingBox] = []
     if frame_detections:
-        for dets in frame_detections:
-            entities = group_subject_entities(dets)
+        grouped_per_frame = [group_subject_entities(dets) for dets in frame_detections]
+        all_kinds = {entity.primary_kind for entities in grouped_per_frame for entity in entities}
+        is_human_animal_interaction = (
+            auto_merge_interactive
+            and target_strategy is CropTargetStrategy.PRIMARY
+            and bool(all_kinds & _HUMAN_ENTITY_KINDS)
+            and bool(all_kinds & _ANIMAL_ENTITY_KINDS)
+        )
+
+        for entities in grouped_per_frame:
             if not entities:
                 continue
-            if target_strategy is CropTargetStrategy.UNION or target_strategy is CropTargetStrategy.EACH:
+            if (
+                target_strategy is CropTargetStrategy.UNION
+                or target_strategy is CropTargetStrategy.EACH
+                or is_human_animal_interaction
+            ):
                 subject_boxes.append(_union_boxes([e.bbox for e in entities]))
             elif target_strategy is CropTargetStrategy.INDEX and 1 <= target_index <= len(entities):
                 subject_boxes.append(entities[target_index - 1].bbox)
