@@ -35,13 +35,20 @@ from anime_meme.core.config import (
 from anime_meme.core.cropping import (
     CropRegion,
     CropTargetStrategy,
+    DynamicCropPlan,
+    MotionEnvelope,
+    OutputCanvas,
     StaticCropConfig,
     SubjectEntity,
     apply_crop,
     compute_crop_region,
+    compute_motion_envelope,
+    extract_motion_hotspot_box,
     group_subject_entities,
     parse_aspect_ratio,
+    plan_dynamic_gif_crop,
     plan_static_crops,
+    render_dynamic_crop_frame,
 )
 from anime_meme.core.dedup import (
     PHASH_BITS,
@@ -55,7 +62,12 @@ from anime_meme.core.dedup import (
     phash_distance,
     phash_similarity,
 )
-from anime_meme.core.encoding import ExportedImage, save_static_image
+from anime_meme.core.encoding import (
+    ExportedAnimation,
+    ExportedImage,
+    encode_animated_frames,
+    save_static_image,
+)
 from anime_meme.core.env_check import EnvironmentInfo, check_environment
 from anime_meme.core.exceptions import (
     AnimeMemeError,
@@ -68,7 +80,10 @@ from anime_meme.core.exceptions import (
 from anime_meme.core.logging_setup import get_logger, parse_log_level, setup_logging
 from anime_meme.core.pipeline import (
     ExportedCandidate,
+    ExportedGifCandidate,
+    GifPipelineReport,
     MvpPipelineReport,
+    run_gif_pipeline,
     run_mvp_pipeline,
 )
 from anime_meme.core.subject import (
@@ -90,6 +105,7 @@ from anime_meme.core.video import (
     probe_video,
 )
 from anime_meme.core.vision import (
+    ActionClip,
     FrameQualityMetrics,
     QualityConfig,
     QualityRejectReason,
@@ -100,10 +116,12 @@ from anime_meme.core.vision import (
     compute_local_motion,
     evaluate_frame_quality,
     iter_adaptive_frames,
+    select_action_clips,
     to_eval_gray,
 )
 
 __all__ = [
+    "ActionClip",
     "AnalysisPreset",
     "AnimatedFormat",
     "AnimeMemeError",
@@ -120,15 +138,19 @@ __all__ = [
     "DedupResult",
     "DependencyError",
     "DevicePreference",
+    "DynamicCropPlan",
     "EXPRESSION_PRESET_VALUES",
     "EnvironmentInfo",
     "ExportError",
+    "ExportedAnimation",
     "ExportedCandidate",
+    "ExportedGifCandidate",
     "ExportedImage",
     "ExpressionPreset",
     "FrameQualityMetrics",
     "FrameSubjectAnalysis",
     "GifCropMode",
+    "GifPipelineReport",
     "ImageFingerprint",
     "ImageFormat",
     "LetterboxResult",
@@ -136,9 +158,11 @@ __all__ = [
     "ModelManager",
     "ModelSpec",
     "ModelStatus",
+    "MotionEnvelope",
     "MvpPipelineReport",
     "OnnxSessionWrapper",
     "OnnxSubjectAnalyzer",
+    "OutputCanvas",
     "PHASH_BITS",
     "PaddingFillMode",
     "QualityConfig",
@@ -167,11 +191,14 @@ __all__ = [
     "compute_fingerprint",
     "compute_frame_motion",
     "compute_local_motion",
+    "compute_motion_envelope",
     "compute_phash",
     "compute_sha256",
     "decode_yolo_output",
     "detect_scenes",
+    "encode_animated_frames",
     "evaluate_frame_quality",
+    "extract_motion_hotspot_box",
     "get_logger",
     "get_model_spec",
     "group_subject_entities",
@@ -184,11 +211,15 @@ __all__ = [
     "parse_log_level",
     "phash_distance",
     "phash_similarity",
+    "plan_dynamic_gif_crop",
     "plan_static_crops",
     "probe_video",
+    "render_dynamic_crop_frame",
     "resolve_providers",
+    "run_gif_pipeline",
     "run_mvp_pipeline",
     "save_static_image",
+    "select_action_clips",
     "setup_logging",
     "to_eval_gray",
     "unletterbox_boxes",

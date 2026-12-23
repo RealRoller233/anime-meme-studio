@@ -1,5 +1,6 @@
 """传统 CV 便宜质检与混合自适应抽帧子包（纯 Python 核心层，严禁导入 PySide6）。"""
 
+from anime_meme.core.vision.clip_selector import ActionClip, select_action_clips
 from anime_meme.core.vision.models import (
     FrameQualityMetrics,
     QualityConfig,
@@ -17,6 +18,7 @@ from anime_meme.core.vision.quality import (
 from anime_meme.core.vision.sampler import iter_adaptive_frames
 
 __all__ = [
+    "ActionClip",
     "FrameQualityMetrics",
     "QualityConfig",
     "QualityRejectReason",
@@ -27,5 +29,6 @@ __all__ = [
     "compute_local_motion",
     "evaluate_frame_quality",
     "iter_adaptive_frames",
+    "select_action_clips",
     "to_eval_gray",
 ]
