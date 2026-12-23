@@ -406,6 +406,7 @@ class MediaExportProfile:
     image_max_width: int = 1024
     image_max_height: int = 1024
     image_quality: int = 92
+    image_aspect_ratio: str | None = None
     animated_format: AnimatedFormat = AnimatedFormat.GIF
     gif_crop_mode: GifCropMode = GifCropMode.MOTION_PRIORITY_FLEXIBLE_RATIO
     crop_padding_ratio: float = 0.12
@@ -429,6 +430,31 @@ class MediaExportProfile:
         self.image_quality = _validate_int(
             self.image_quality, "image_quality", min_val=1, max_val=100
         )
+        if self.image_aspect_ratio is not None:
+            if not isinstance(self.image_aspect_ratio, str) or not self.image_aspect_ratio.strip():
+                raise ConfigError("字段 image_aspect_ratio 必须为非空比例字符串（如 '1:1'、'4:3'）")
+            normalized_ar = self.image_aspect_ratio.strip().replace("：", ":")
+            if ":" in normalized_ar:
+                parts = normalized_ar.split(":")
+                if len(parts) != 2:
+                    raise ConfigError(f"字段 image_aspect_ratio 格式无效: {self.image_aspect_ratio!r}")
+                try:
+                    w_val, h_val = float(parts[0]), float(parts[1])
+                except ValueError as exc:
+                    raise ConfigError(f"字段 image_aspect_ratio 数值无效: {self.image_aspect_ratio!r}") from exc
+                if not (math.isfinite(w_val) and math.isfinite(h_val)) or w_val <= 0 or h_val <= 0:
+                    raise ConfigError(f"字段 image_aspect_ratio 分子分母必须大于 0: {self.image_aspect_ratio!r}")
+                ratio_val = w_val / h_val
+            else:
+                try:
+                    ratio_val = float(normalized_ar)
+                except ValueError as exc:
+                    raise ConfigError(f"字段 image_aspect_ratio 无法解析: {self.image_aspect_ratio!r}") from exc
+                if not math.isfinite(ratio_val) or ratio_val <= 0:
+                    raise ConfigError(f"字段 image_aspect_ratio 必须大于 0: {self.image_aspect_ratio!r}")
+            if ratio_val < 0.1 or ratio_val > 10.0:
+                raise ConfigError(f"字段 image_aspect_ratio 超出合理范围 [0.1, 10.0]: {self.image_aspect_ratio!r}")
+            self.image_aspect_ratio = normalized_ar
         self.animated_format = _parse_enum(
             self.animated_format, AnimatedFormat, "animated_format"
         )
@@ -436,7 +462,7 @@ class MediaExportProfile:
             self.gif_crop_mode, GifCropMode, "gif_crop_mode"
         )
         self.crop_padding_ratio = _validate_float(
-            self.crop_padding_ratio, "crop_padding_ratio", min_val=0.0, max_val=0.5
+            self.crop_padding_ratio, "crop_padding_ratio", min_val=0.0, max_val=2.0
         )
         self.padding_fill_mode = _parse_enum(
             self.padding_fill_mode, PaddingFillMode, "padding_fill_mode"
@@ -469,6 +495,7 @@ class MediaExportProfile:
             "image_max_width": self.image_max_width,
             "image_max_height": self.image_max_height,
             "image_quality": self.image_quality,
+            "image_aspect_ratio": self.image_aspect_ratio,
             "animated_format": self.animated_format.value,
             "gif_crop_mode": self.gif_crop_mode.value,
             "crop_padding_ratio": self.crop_padding_ratio,
@@ -493,6 +520,7 @@ class MediaExportProfile:
             "image_max_width",
             "image_max_height",
             "image_quality",
+            "image_aspect_ratio",
             "animated_format",
             "gif_crop_mode",
             "crop_padding_ratio",

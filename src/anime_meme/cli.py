@@ -23,6 +23,7 @@ from anime_meme.core.config import (
     ImageFormat,
     SubjectCategory,
 )
+from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.env_check import check_environment
 from anime_meme.core.exceptions import AnimeMemeError, ConfigError
 from anime_meme.core.logging_setup import setup_logging
@@ -218,6 +219,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="ONNX 推理设备偏好（auto / cpu / cuda / dml / coreml）",
     )
     extract_parser.add_argument(
+        "--crop-subject",
+        action="store_true",
+        help="开启以人物/动物为中心的真实原图背景留白裁剪（自动启用 AI 定位）",
+    )
+    extract_parser.add_argument(
+        "--aspect-ratio",
+        default=None,
+        help="输出图片目标高宽比（如 1:1、4:3、3:4、16:9），零拉伸不变形",
+    )
+    extract_parser.add_argument(
+        "--crop-padding",
+        type=float,
+        default=None,
+        help="主体周围截取真实原图背景的留白比例（0.0 ~ 2.0，默认 0.35）",
+    )
+    extract_parser.add_argument(
+        "--crop-strategy",
+        choices=[item.value for item in CropTargetStrategy],
+        default=None,
+        help="多人裁剪策略：primary（默认单人主角）| union（全体合框）| index（指定第N人）| each（每人单独裁一张）",
+    )
+    extract_parser.add_argument(
+        "--crop-target-index",
+        type=int,
+        default=1,
+        help="在 --crop-strategy index 模式下，选择画面从左到右第 N 个人物（1-based，默认 1）",
+    )
+    extract_parser.add_argument(
+        "--strict-target",
+        action="store_true",
+        help="在 --crop-strategy index 模式下，若帧内人数不足则跳过该帧（默认回退主角防 0 输出）",
+    )
+    extract_parser.add_argument(
+        "--allow-crop-overflow",
+        action="store_true",
+        help="超大留白超出原图边界时允许模糊/纯色补边（默认关闭，确保 100%% 真实原图）",
+    )
+    extract_parser.add_argument(
         "--max-export",
         type=int,
         default=None,
@@ -347,8 +386,44 @@ def _handle_extract(args: argparse.Namespace) -> int:
     effective_log_level = args.log_level if args.log_level is not None else config.log_level
     setup_logging(level=effective_log_level)
 
+    crop_requested = bool(
+        args.crop_subject
+        or args.aspect_ratio is not None
+        or args.crop_padding is not None
+        or args.crop_strategy is not None
+        or config.export.image_aspect_ratio is not None
+    )
+    crop_config: StaticCropConfig | None = None
+    if crop_requested:
+        crop_config = StaticCropConfig(
+            aspect_ratio=(
+                args.aspect_ratio
+                if args.aspect_ratio is not None
+                else config.export.image_aspect_ratio
+            ),
+            padding_ratio=(
+                args.crop_padding
+                if args.crop_padding is not None
+                else 0.35
+            ),
+            target_strategy=(
+                CropTargetStrategy(args.crop_strategy)
+                if args.crop_strategy is not None
+                else CropTargetStrategy.PRIMARY
+            ),
+            target_index=args.crop_target_index,
+            strict_target=bool(args.strict_target),
+            allow_overflow_padding=bool(args.allow_crop_overflow),
+            padding_fill_mode=config.export.padding_fill_mode,
+        )
+
     subject_analyzer = None
-    ai_enabled = bool(args.use_ai or args.subjects is not None)
+    ai_enabled = bool(
+        args.use_ai
+        or args.subjects is not None
+        or args.crop_subject
+        or args.crop_strategy is not None
+    )
     if ai_enabled:
         resolved_subjects = set(config.selection.resolved_subject_categories)
         require_tagger = (
@@ -368,6 +443,7 @@ def _handle_extract(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         sampling_config=sampling_config,
         subject_analyzer=subject_analyzer,
+        crop_config=crop_config,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )

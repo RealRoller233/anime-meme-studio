@@ -52,6 +52,7 @@ class ExportedCandidate:
     front_face_score: float = 0.0
     detections: tuple[dict[str, Any], ...] = ()
     top_tags: tuple[tuple[str, float], ...] = ()
+    crop_region: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 manifest.json 的字典。"""
@@ -85,6 +86,8 @@ class ExportedCandidate:
                 "detections": list(self.detections),
                 "top_tags": [[name, round(score, 4)] for name, score in self.top_tags],
             }
+        if self.crop_region is not None:
+            data["crop_region"] = self.crop_region
         return data
 
 

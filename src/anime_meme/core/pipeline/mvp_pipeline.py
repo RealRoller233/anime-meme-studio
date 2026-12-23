@@ -15,6 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from anime_meme.core.config import AppConfig, ImageFormat
+from anime_meme.core.cropping import (
+    CropRegion,
+    StaticCropConfig,
+    apply_crop,
+    plan_static_crops,
+)
 from anime_meme.core.dedup.coarse import CoarseDeduplicator
 from anime_meme.core.encoding.image_encoder import save_static_image
 from anime_meme.core.exceptions import ConfigError, ExportError
@@ -64,10 +70,11 @@ def run_mvp_pipeline(
     output_dir: str | Path | None = None,
     sampling_config: SamplingConfig | None = None,
     subject_analyzer: SubjectAnalyzerProtocol | None = None,
+    crop_config: StaticCropConfig | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
 ) -> MvpPipelineReport:
-    """执行端到端静态表情包提取流程（支持可选 ONNX 主体识别与正脸优先）。
+    """执行端到端静态表情包提取流程（支持可选 ONNX 主体识别与智能居中留白裁剪）。
 
     Args:
         video_path: 输入本地视频路径。
@@ -76,6 +83,7 @@ def run_mvp_pipeline(
         sampling_config: 可选自定义抽帧阈值配置；为 None 时联动 ``config.selection.analysis_preset``。
         subject_analyzer: 可选主体分析器（如 ``OnnxSubjectAnalyzer``）；仅对通过质检与去重
             的少量候选帧执行，严禁逐帧调用。
+        crop_config: 可选静态智能裁剪配置（支持自定义高宽比、真实原图留白与多人策略）。
         max_exports: 可选最大导出张数上限（正整数）；达到上限即停止或按正脸优先级截断。
         write_manifest: 是否在输出目录生成 ``manifest.json`` 清单文件，默认 True。
 
@@ -93,6 +101,9 @@ def run_mvp_pipeline(
         effective_config = config
     else:
         raise ConfigError("config 必须为 AppConfig 实例")
+
+    if crop_config is not None and not isinstance(crop_config, StaticCropConfig):
+        raise ConfigError("crop_config 必须为 StaticCropConfig 实例")
 
     if max_exports is not None:
         if isinstance(max_exports, bool) or not isinstance(max_exports, int) or max_exports < 1:
@@ -174,11 +185,13 @@ def run_mvp_pipeline(
         pending: _PendingExportMeta,
         hq_rgb: object,
         analysis: FrameSubjectAnalysis | None,
+        crop_region: CropRegion | None = None,
+        suffix: str = "",
     ) -> ExportedCandidate:
         ts_ms = int(round(pending.timestamp_sec * 1000))
         file_name = (
             f"{safe_stem}_s{pending.scene_index:03d}"
-            f"_t{ts_ms:07d}_f{pending.frame_index:06d}.{file_ext}"
+            f"_t{ts_ms:07d}_f{pending.frame_index:06d}{suffix}.{file_ext}"
         )
         file_path = target_dir / file_name
         png_metadata = {
@@ -197,8 +210,21 @@ def run_mvp_pipeline(
                 png_metadata["primary_subject"] = analysis.primary_category.value
             png_metadata["has_front_face"] = "true" if analysis.has_front_face else "false"
 
+        img_to_save = hq_rgb
+        if crop_region is not None:
+            assert crop_config is not None
+            img_to_save = apply_crop(
+                hq_rgb,  # type: ignore[arg-type]
+                crop_region,
+                padding_fill_mode=crop_config.padding_fill_mode,
+            )
+            png_metadata["crop_target"] = crop_region.target_label
+            png_metadata["crop_box"] = (
+                f"{crop_region.x1},{crop_region.y1},{crop_region.x2},{crop_region.y2}"
+            )
+
         saved = save_static_image(
-            hq_rgb,  # type: ignore[arg-type]
+            img_to_save,  # type: ignore[arg-type]
             file_path,
             profile=effective_config.export,
             metadata=png_metadata,
@@ -236,7 +262,34 @@ def run_mvp_pipeline(
                 else ()
             ),
             top_tags=analysis.top_tags if analysis is not None else (),
+            crop_region=crop_region.to_dict() if crop_region is not None else None,
         )
+
+    def _export_frame_with_crop(
+        pending: _PendingExportMeta,
+        hq_rgb: object,
+        analysis: FrameSubjectAnalysis | None,
+    ) -> int:
+        """按 crop_config 导出一帧的 0/1/N 张图，返回因严格目标未命中而跳过的计数。"""
+        if crop_config is None:
+            exported_items.append(_export_one(pending, hq_rgb, analysis))
+            return 0
+
+        hq_h, hq_w = hq_rgb.shape[:2]  # type: ignore[attr-defined]
+        dets = analysis.detections if analysis is not None else ()
+        regions = plan_static_crops(hq_w, hq_h, dets, config=crop_config)
+        if not regions:
+            return 1
+
+        multi = len(regions) > 1
+        for region in regions:
+            suffix = f"_{region.target_label}" if multi else ""
+            exported_items.append(
+                _export_one(pending, hq_rgb, analysis, crop_region=region, suffix=suffix)
+            )
+            if max_exports is not None and len(exported_items) >= max_exports:
+                break
+        return 0
 
     if pending_exports:
         target_timestamps = [item.timestamp_sec for item in pending_exports]
@@ -244,15 +297,19 @@ def run_mvp_pipeline(
 
         if subject_analyzer is None:
             for pending, hq_frame in zip(pending_exports, hq_frames):
-                exported_items.append(_export_one(pending, hq_frame.rgb, None))
+                subject_filtered_count += _export_frame_with_crop(pending, hq_frame.rgb, None)
+                if max_exports is not None and len(exported_items) >= max_exports:
+                    break
         elif max_exports is None:
-            # 无需按上限重排时：流式边做 AI 主体过滤边落盘，零图像数组累积
+            # 无需按上限重排时：流式边做 AI 主体过滤与裁剪边落盘，零图像数组累积
             for pending, hq_frame in zip(pending_exports, hq_frames):
                 analysis = subject_analyzer.analyze(hq_frame.rgb)
                 if not analysis.matches_profile(effective_config.selection):
                     subject_filtered_count += 1
                     continue
-                exported_items.append(_export_one(pending, hq_frame.rgb, analysis))
+                subject_filtered_count += _export_frame_with_crop(
+                    pending, hq_frame.rgb, analysis
+                )
         else:
             # 启用 AI 且设有 max_exports 时：仅缓存轻量元数据，优先保留清晰正脸与高清晰帧
             matched_records: list[tuple[_PendingExportMeta, FrameSubjectAnalysis]] = []
@@ -279,7 +336,11 @@ def run_mvp_pipeline(
                 final_timestamps = [pair[0].timestamp_sec for pair in matched_records]
                 final_frames = iter_frames_at_timestamps(metadata.path, final_timestamps)
                 for (pending, analysis), hq_frame in zip(matched_records, final_frames):
-                    exported_items.append(_export_one(pending, hq_frame.rgb, analysis))
+                    subject_filtered_count += _export_frame_with_crop(
+                        pending, hq_frame.rgb, analysis
+                    )
+                    if len(exported_items) >= max_exports:
+                        break
 
     manifest_path: Path | None = (target_dir / "manifest.json") if write_manifest else None
     report = MvpPipelineReport(

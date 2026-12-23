@@ -72,19 +72,24 @@ class SubjectDetection:
         kind: 目标类型（如 ``"face"``、``"head"``、``"person"``、``"animal"``）。
         confidence: 模型置信度（0.0 ~ 1.0）。
         bbox: 原图坐标系下的边界框。
+        character_id: 可选角色聚类标识（为后续 CCIP 跨镜头角色区分预留）。
     """
 
     kind: str
     confidence: float
     bbox: BoundingBox
+    character_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
-        return {
+        data: dict[str, Any] = {
             "kind": self.kind,
             "confidence": round(self.confidence, 4),
             "bbox": self.bbox.to_dict(),
         }
+        if self.character_id is not None:
+            data["character_id"] = self.character_id
+        return data
 
 
 @dataclass(frozen=True)
