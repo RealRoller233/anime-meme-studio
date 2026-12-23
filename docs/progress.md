@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 3B（以人物/动物为中心的真实原图留白 + 自定义高宽比智能裁剪）已完成**（分支 `ai/phase3b-smart-cropping`）→ 待合并与真机实测后启动 **Phase 3C（动图 GIF 编码与三层动态裁剪）**
+- **当前阶段**：**Phase 3C（动图 GIF 编码与三层动态裁剪闭环）已完成**（分支 `ai/phase3c-gif-dynamic-crop`）→ Phase 3（AI 主体多选识别 + 静态智能留白裁剪 + 动图 GIF 三层动态裁剪）整体收官，待合并与真机实测后启动 **Phase 4**
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #9 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #10 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -17,21 +17,25 @@
 - [x] Phase 2 端到端零 AI MVP 流水线与命令行入口（PR #7 已合并）：新增原画质按时间戳流式回取 `iter_frames_at_timestamps()`、端到端编排 `src/anime_meme/core/pipeline/`（`run_mvp_pipeline` + `manifest.json`）与 CLI（`src/anime_meme/cli.py` + `anime-meme` 命令注册），全量 64 项测试 0 警告通过
 - [x] Phase 2.5 零 AI 防漏与转场去重优化（PR #8 已合并）：新增 Top-15% 局部高变化区运动检测、镜头起首稳定等待与中后段保底采样、全局亮暗/对比度对齐（消除淡入黑屏/淡出白屏转场的假运动峰值与半黑抢帧）、粗去重器 64×64 缩略图均值+标准差对齐 Top-5% 局部差分保护、CLI 微调参数与图片 `.gitignore` 防护，全量 70 项测试 0 警告通过
 - [x] Phase 3A 跨平台 ONNX 推理与主体多选识别（PR #9 已合并）：新增 `src/anime_meme/core/anime_ai/`（Provider 自动解析与 CPU 回退、模型注册表与按需下载管理器、纯 NumPy/OpenCV Letterbox+NMS+YOLO 检测器与 WD-Tagger v3 推理器）与 `src/anime_meme/core/subject/`（`BoundingBox`、`SubjectDetection`、`FrameSubjectAnalysis`、`OnnxSubjectAnalyzer` 主类别+次标签路由与正脸优先），接入 `run_mvp_pipeline` 与 CLI（`anime-meme models list|download`、`extract --use-ai --subjects --device`），全量 79 项测试 0 警告通过
-- [x] Phase 3B 智能居中原图留白与自定义高宽比裁剪：新增 `src/anime_meme/core/cropping/`（`CropTargetStrategy`、`SubjectEntity`、`CropRegion`、`StaticCropConfig`、`parse_aspect_ratio`、`group_subject_entities`、`compute_crop_region`、`plan_static_crops`、`apply_crop`），实现人物 `face+head` 实体聚合、4 种多人策略（`primary` 单人主角默认 / `union` 全体合框 / `index` 按序号或预留 `character_id` 指定特定人物 / `each` 每人单独拆单）、真实原图背景留白与撞边自动顺移（默认 100% 真原图零变形），并接入流水线、配置与 CLI（`--crop-subject` / `--aspect-ratio` / `--crop-padding` / `--crop-strategy` / `--crop-target-index` / `--strict-target`）；同步修复拟人化动物（如黑猫）误检 `human`/`scenery` 问题并自动重标误检框为 `animal`，全量 89 项测试 0 警告通过
+- [x] Phase 3B 智能居中原图留白与自定义高宽比裁剪（PR #10 已合并）：新增 `src/anime_meme/core/cropping/` 静态智能裁剪引擎，实现人物 `face+head` 实体聚合、4 种多人策略（`primary` / `union` / `index` / `each`）、真实原图背景留白与撞边自动顺移；同步修复拟人化动物（如《日常》坂本先生）误检 `human`/`scenery` 问题并自动重标误检框为 `animal`，全量 89 项测试 0 警告通过
+- [x] Phase 3C 动图 GIF 编码与三层动态裁剪闭环：新增 `src/anime_meme/core/cropping/dynamic.py`（严格区分 `MotionEnvelope` → `CropRegion` → `OutputCanvas` 三层，含去全局平移相位相关、跨步基准帧运动热区与人宠互动自动合框）、`src/anime_meme/core/vision/clip_selector.py`（帧级硬切二次守门防同背景正反打串镜头 + 高召回「短/中纯镜头整段保留、长镜头 35% 重叠滑窗、Top-3% 精细局部运动捕捉」）、`src/anime_meme/core/encoding/animated_encoder.py`（FFmpeg 单进程 `scale=...:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse` 高画质 GIF + Animated WebP / APNG，默认 15 fps / 640px 上限 / 不限体积画质优先，可选 `--max-size-mb` 梯度降级重试）、`src/anime_meme/core/pipeline/gif_pipeline.py` 与 CLI `anime-meme extract-gif`（默认统一筛选 `human,animal` 人物+动物，保留 `--subjects` 高级覆盖），全量 104 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
 - **视频解码与镜头切分方案**：选用 `PyAV`（`av>=13.0`）流式生成器逐帧解码 + `PySceneDetect`（`scenedetect>=0.6.4`，显式指定 `backend="pyav"`，`AdaptiveDetector` 默认）。实测 `scenedetect 0.7.4` 已直接依赖 `opencv-python`，为避免同一虚拟环境中 `opencv-python` 与 `opencv-python-headless` 互相覆写 `cv2`，`pyproject.toml` 暂不重复声明 `opencv-python-headless`。
 - **低清质检与自适应抽帧方案**：复用 OpenCV + NumPy 在 `320px` 归一化宽度下计算亮度均值/标准差与拉普拉斯方差，采用单遍流式扫描 + 场景指针推进 + 常量级单帧灰度缓存；Phase 2.5 补充局部 Top-15% 运动峰值检测、镜头起首 0.25s 稳定窗口与中后段保底采样，并引入全局亮暗/对比度线性对齐与淡入等待。
 - **粗去重与静态图导出方案**：直接复用 OpenCV `cv2.dct` 实现标准 64 位 DCT pHash + `hashlib.sha256` 构成两级粗去重，并配 64×64 缩略图均值+标准差对齐 Top-5% 局部差分保护；静态图编码使用 `Pillow>=11.2`（MIT-CMU），支持 PNG/JPEG/WebP/AVIF 与 LANCZOS 缩放。
-- **跨平台 AI 推理与主体识别方案**：采用纯 `onnxruntime>=1.19`（MIT，CPU 保底；可选组预留 `cuda`/`directml`）+ `huggingface-hub>=0.25`（Apache-2.0）薄封装，选用 `deepghs/anime_face_detection`（MIT）、`deepghs/anime_head_detection`（MIT）与 `SmilingWolf/wd-vit-tagger-v3`（Apache-2.0），仅在初筛去重后的少量候选帧上按需推理。
-- **智能居中原图留白裁剪方案**：零新增依赖，先将同人重叠 `face+head` 聚合为独立实体并从左到右编号，再按「原图背景留白外扩 → 目标高宽比只扩不压 → 撞边向内顺移」保证默认 100% 真实原图零变形；多人策略支持 `primary`（正脸 > 面积 > 居中+置信度，默认）/ `union` / `index`（预留 `character_id` 衔接后续 CCIP 聚类）/ `each`。
+- **跨平台 AI 推理与主体识别方案**：采用纯 `onnxruntime>=1.19`（MIT，CPU 保底；可选组预留 `cuda`/`directml`）+ `huggingface-hub>=0.25`（Apache-2.0）薄封装，选用 `deepghs/anime_face_detection`（MIT）、`deepghs/anime_head_detection`（MIT）与 `SmilingWolf/wd-vit-tagger-v3`（Apache-2.0），支持 `no_humans` 语义否决拟人化动物误检并自动重标动物框。
+- **智能居中原图留白裁剪方案**：先将同人重叠 `face+head` 聚合为独立实体并从左到右编号，再按「原图背景留白外扩 → 目标高宽比只扩不压 → 撞边向内顺移」保证默认 100% 真实原图零变形；多人策略支持 `primary` / `union` / `index` / `each`。
+- **动图 GIF 编码与三层动态裁剪方案**：零新增 Python 依赖，调用系统 FFmpeg 单进程滤镜图（`scale=W:H:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse`，无需写临时调色板，默认 15 fps / 640×640 上限 / `gif_max_size_mb=None` 画质优先，显式传预算时再自动梯度降级，严禁内嵌 AGPL 的 `gifski`）；严格按 `MotionEnvelope` → `CropRegion` → `OutputCanvas` 三层执行；选段采用「双重硬切守门（HSV 直方图 + 空间结构 NCC + 摇镜平移对齐保护）+ 短/中单镜头整段保留 + 长镜头重叠滑窗 + Top-3% 精细局部运动」高召回策略，`extract-gif` 默认统一筛选人物与动物并自动合框保护人宠互动场景。
 
 ## 开发环境与待确认项
 - [x] 主力操作系统与显卡型号：Arch Linux x86_64（KDE Plasma 6 Wayland，1.25x 缩放）、Intel Core i9-13900HX、NVIDIA GeForce RTX 4060 Laptop GPU（独显，驱动 620.85.02）+ Intel UHD（核显）、32 GB 内存（后续可按需在本机 `.venv` 选用 `onnxruntime-gpu` 开启 CUDA 加速，同时保持 CPU 保底）
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一阶段路线（Phase 3 后续）
-1. **Phase 3C（动图 GIF 编码与三层动态裁剪）**：复用 3A 检测框与 3B 裁剪几何引擎，实现 FFmpeg 两遍调色板（`palettegen`/`paletteuse`）+ 体积预算自动降级 GIF/Animated WebP/APNG 编码器，落地「`MotionEnvelope` → `CropRegion` → `OutputCanvas`」三层动态裁剪（运动完整优先 + 严格比例补边）与动作片段自动选取，接入 CLI 导出动图表情包。
-2. **后续扩展**：表情夸张度偏好打分（复用 WD-Tagger 表情标签，钟形曲线低/中/高可调）、CCIP 跨镜头角色聚类（对接 `character_id`）、软字幕解析与双维度筛选、本地 SQLite 素材库管理。
+## 下一阶段路线（Phase 4 候选，待用户确认优先级）
+1. **表情夸张程度偏好筛选（核心产品约束 1）**：直接复用已下载的 `wd_vit_tagger_v3` 表情标签，计算连续表情强度 `I ∈ [0,1]` 并用钟形曲线 `exp(-(I-P)^2/(2σ^2))` 匹配用户 `low/medium/high`（或连续滑杆）偏好，实现“既能筛出空银子式平静三无表情，也能筛出夸张颜艺”。
+2. **字幕双维度筛选（核心产品约束 2）**：接入 `pysubs2` + PyAV 软字幕解析（及可选 RapidOCR 硬字幕），落地「字幕存在性与遮挡率」+「台词搞笑/反差价值」双维度与三种模式默认软排序。
+3. **本地 SQLite 素材库管理与秒级重裁/重编码**：把 `manifest.json` 升级为本地 SQLite 项目库，无需重跑视频分析即可秒级改比例、改留白或重压 GIF。
+4. **跨镜头角色聚类（CCIP ONNX）与 PySide6 桌面 GUI**：按角色 A/B/C 自动归类人物并对接 `character_id` 筛选，随后封装跨平台桌面图形界面。

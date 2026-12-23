@@ -1,0 +1,243 @@
+"""Phase 3C 端到端动图（GIF）提取、三层动态裁剪与 CLI extract-gif 的集成测试。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import av
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from anime_meme.cli import main as cli_main
+from anime_meme.core.config import (
+    AnimatedFormat,
+    AppConfig,
+    GifCropMode,
+    MediaExportProfile,
+    SelectionProfile,
+    SubjectCategory,
+)
+from anime_meme.core.pipeline import run_gif_pipeline
+from anime_meme.core.subject import (
+    BoundingBox,
+    FrameSubjectAnalysis,
+    SubjectDetection,
+)
+
+
+def _create_waving_action_video(
+    output_path: Path,
+    *,
+    width: int = 640,
+    height: int = 360,
+    fps: int = 12,
+    duration_sec: int = 3,
+) -> Path:
+    """合成 3 秒 640x360 含明显人物挥手动作的临时测试 MP4。"""
+    total_frames = fps * duration_sec
+    with av.open(str(output_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        codec_ctx = getattr(stream, "cctx", stream.codec_context)
+        codec_ctx.width = width
+        codec_ctx.height = height
+        codec_ctx.pix_fmt = "yuv420p"
+
+        for idx in range(total_frames):
+            img = np.full((height, width, 3), (220, 232, 242), dtype=np.uint8)
+            # 人物头部固定在中心偏左
+            cv2.circle(img, (260, 170), 60, (250, 224, 210), thickness=-1)
+            cv2.circle(img, (260, 170), 60, (25, 25, 30), thickness=3)
+            # 0.5s ~ 2.5s 之间手臂大幅来回挥动
+            wave_offset = int(round(np.sin(idx * 0.6) * 75))
+            arm_x = 390 + wave_offset
+            arm_y = 170 - abs(wave_offset) // 2
+            cv2.line(img, (310, 210), (arm_x, arm_y), (40, 80, 210), thickness=18)
+            cv2.circle(img, (arm_x, arm_y), 16, (250, 210, 185), thickness=-1)
+
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        for packet in stream.encode():
+            container.mux(packet)
+
+    return output_path
+
+
+def test_gif_pipeline_end_to_end_with_three_layer_dynamic_crop(tmp_path: Path) -> None:
+    """端到端验证动作选段 + Mock 主体检测 + 三层动态裁剪 + 多帧 GIF 与 gif_manifest.json。"""
+    video_path = _create_waving_action_video(tmp_path / "wave_ep01.mp4")
+    out_dir = tmp_path / "gif_out"
+
+    class _MockHumanAnalyzer:
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.HUMAN,
+                matched_categories=(SubjectCategory.HUMAN,),
+                has_front_face=True,
+                front_face_score=0.95,
+                detections=(
+                    SubjectDetection(
+                        kind="head",
+                        confidence=0.95,
+                        bbox=BoundingBox(200.0, 110.0, 320.0, 230.0),
+                    ),
+                ),
+            )
+
+    cfg = AppConfig(
+        selection=SelectionProfile(subject_categories=(SubjectCategory.HUMAN,)),
+        export=MediaExportProfile(
+            animated_format=AnimatedFormat.GIF,
+            gif_crop_mode=GifCropMode.MOTION_PRIORITY_FLEXIBLE_RATIO,
+            crop_padding_ratio=0.15,
+            gif_max_width=360,
+            gif_max_height=360,
+            gif_fps=10,
+            gif_max_duration_sec=3.0,
+            gif_max_size_mb=5.0,
+        ),
+    )
+
+    report = run_gif_pipeline(
+        video_path,
+        config=cfg,
+        output_dir=out_dir,
+        subject_analyzer=_MockHumanAnalyzer(),
+    )
+
+    assert report.exported_count >= 1
+    assert report.manifest_path == out_dir / "gif_manifest.json"
+    assert report.manifest_path.exists()
+
+    item = report.items[0]
+    assert item.file_path.exists()
+    assert item.frame_count >= 6
+    assert item.width <= 360 and item.height <= 360
+    assert item.primary_subject == "human"
+    # 验证 manifest 显式包含三层动态裁剪结构
+    assert "motion_envelope" in item.dynamic_crop
+    assert "crop_region" in item.dynamic_crop
+    assert "output_canvas" in item.dynamic_crop
+    # MotionEnvelope 应包住向右挥出的手臂（远超头框 x2=320）
+    assert item.dynamic_crop["motion_envelope"]["bbox"]["x2"] > 380.0
+
+    with Image.open(item.file_path) as loaded:
+        assert loaded.format == "GIF"
+        assert getattr(loaded, "n_frames", 1) == item.frame_count
+
+    manifest = json.loads(report.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["stats"]["exported_count"] == report.exported_count
+
+
+def test_cli_extract_gif_single_clip_strict_ratio(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 CLI extract-gif 的 --single-clip 与 strict_ratio_with_padding 严格 1:1 输出。"""
+    video_path = _create_waving_action_video(tmp_path / "cli_wave.mp4")
+    out_dir = tmp_path / "cli_gif_out"
+
+    exit_code = cli_main(
+        [
+            "extract-gif",
+            str(video_path),
+            "-o",
+            str(out_dir),
+            "--start",
+            "0.5",
+            "--end",
+            "2.0",
+            "--single-clip",
+            "--crop-mode",
+            "strict_ratio_with_padding",
+            "--aspect-ratio",
+            "1:1",
+            "--fps",
+            "8",
+            "--max-width",
+            "240",
+            "--max-height",
+            "240",
+            "--log-level",
+            "WARNING",
+        ]
+    )
+
+    assert exit_code == 0
+    stdout = capsys.readouterr().out
+    assert "动图提取完成" in stdout
+
+    gifs = list(out_dir.glob("*.gif"))
+    assert len(gifs) == 1
+    with Image.open(gifs[0]) as loaded:
+        assert loaded.format == "GIF"
+        assert loaded.size[0] == loaded.size[1]
+        assert loaded.size[0] <= 240
+        assert getattr(loaded, "n_frames", 1) >= 6
+
+
+def _create_two_reverse_shots_video(
+    output_path: Path,
+    *,
+    width: int = 320,
+    height: int = 180,
+    fps: int = 10,
+) -> Path:
+    """合成 4 秒含同背景正反打硬切（t=2.0s）的测试视频，验证绝不把两个镜头包进同一 GIF。"""
+    with av.open(str(output_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        codec_ctx = getattr(stream, "cctx", stream.codec_context)
+        codec_ctx.width = width
+        codec_ctx.height = height
+        codec_ctx.pix_fmt = "yuv420p"
+
+        for idx in range(fps * 4):
+            img = np.full((height, width, 3), (225, 232, 240), dtype=np.uint8)
+            if idx < fps * 2:
+                # 前 2 秒：镜头 A（左蓝衣人挥手）
+                cv2.rectangle(img, (20, 90), (120, 180), (35, 65, 150), thickness=-1)
+                cv2.circle(img, (70, 65), 32, (248, 220, 200), thickness=-1)
+                shift = int(round(np.sin(idx * 0.7) * 18))
+                cv2.line(img, (110, 120), (150 + shift, 95), (248, 220, 200), thickness=8)
+            else:
+                # 后 2 秒：镜头 B（左大绿黑板 + 右红衣人挥手）
+                cv2.rectangle(img, (8, 15), (168, 130), (35, 88, 62), thickness=-1)
+                cv2.rectangle(img, (195, 88), (305, 180), (185, 55, 70), thickness=-1)
+                cv2.circle(img, (250, 62), 34, (250, 225, 208), thickness=-1)
+                shift = int(round(np.sin(idx * 0.7) * 18))
+                cv2.line(img, (210, 120), (175 + shift, 100), (250, 225, 208), thickness=8)
+
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+
+        for packet in stream.encode():
+            container.mux(packet)
+
+    return output_path
+
+
+def test_gif_pipeline_never_mixes_two_reverse_shots_into_one_gif(tmp_path: Path) -> None:
+    """端到端验证同背景正反打两镜头必须拆成各自纯净的 GIF，绝不跨 t=2.0s 切点串场。"""
+    video_path = _create_two_reverse_shots_video(tmp_path / "reverse_shot.mp4")
+    out_dir = tmp_path / "reverse_out"
+
+    cfg = AppConfig(
+        export=MediaExportProfile(
+            animated_format=AnimatedFormat.GIF,
+            gif_fps=10,
+            gif_max_duration_sec=4.0,
+            gif_max_size_mb=None,
+        )
+    )
+    report = run_gif_pipeline(video_path, config=cfg, output_dir=out_dir)
+
+    assert report.exported_count == 2
+    first, second = report.items[0], report.items[1]
+    # 第一张 GIF 严格落在镜头 A（t < 2.0s），第二张严格落在镜头 B（t >= 2.0s）
+    assert first.end_sec <= 2.15
+    assert second.start_sec >= 1.90
+    assert first.start_sec < second.start_sec

@@ -18,8 +18,10 @@ from anime_meme import __version__
 from anime_meme.core.anime_ai import BUILTIN_MODELS, ModelManager
 from anime_meme.core.config import (
     AnalysisPreset,
+    AnimatedFormat,
     AppConfig,
     DevicePreference,
+    GifCropMode,
     ImageFormat,
     SubjectCategory,
 )
@@ -27,7 +29,7 @@ from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.env_check import check_environment
 from anime_meme.core.exceptions import AnimeMemeError, ConfigError
 from anime_meme.core.logging_setup import setup_logging
-from anime_meme.core.pipeline import run_mvp_pipeline
+from anime_meme.core.pipeline import run_gif_pipeline, run_mvp_pipeline
 from anime_meme.core.subject import OnnxSubjectAnalyzer
 from anime_meme.core.vision.models import SamplingConfig
 
@@ -273,6 +275,152 @@ def build_parser() -> argparse.ArgumentParser:
         help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
     )
 
+    # 子命令 4：extract-gif
+    gif_parser = subparsers.add_parser(
+        "extract-gif",
+        help="从本地视频自动提取动作片段并导出三层动态裁剪动图（GIF / Animated WebP / APNG）",
+    )
+    gif_parser.add_argument(
+        "video",
+        help="输入本地视频文件路径（如 .mp4 / .mkv）",
+    )
+    gif_parser.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="动图导出目录路径（默认读取配置中的 output_dir）",
+    )
+    gif_parser.add_argument(
+        "-c",
+        "--config",
+        default=None,
+        help="可选 YAML 配置文件路径",
+    )
+    gif_parser.add_argument(
+        "--start",
+        type=float,
+        default=None,
+        help="分析或截取起始时间（秒）",
+    )
+    gif_parser.add_argument(
+        "--end",
+        type=float,
+        default=None,
+        help="分析或截取结束时间（秒）",
+    )
+    gif_parser.add_argument(
+        "--single-clip",
+        action="store_true",
+        help="跳过自动选段，直接将 --start 到 --end 的精准片段压制成 1 张动图",
+    )
+    gif_parser.add_argument(
+        "--format",
+        dest="animated_format",
+        choices=[item.value for item in AnimatedFormat],
+        default=None,
+        help="动图输出格式（默认 gif，可选 webp / apng）",
+    )
+    gif_parser.add_argument(
+        "--crop-mode",
+        choices=[item.value for item in GifCropMode],
+        default=None,
+        help="GIF 三层裁剪画布模式：motion_priority_flexible_ratio（默认运动完整优先）| strict_ratio_with_padding（严格比例+补边）",
+    )
+    gif_parser.add_argument(
+        "--aspect-ratio",
+        default=None,
+        help="在 strict_ratio_with_padding 模式下指定严格高宽比（如 1:1、4:3）",
+    )
+    gif_parser.add_argument(
+        "--crop-padding",
+        type=float,
+        default=None,
+        help="运动包络框四周的真实原图留白比例（0.0 ~ 2.0，默认读取配置）",
+    )
+    gif_parser.add_argument(
+        "--crop-strategy",
+        choices=[
+            CropTargetStrategy.PRIMARY.value,
+            CropTargetStrategy.UNION.value,
+            CropTargetStrategy.INDEX.value,
+        ],
+        default=CropTargetStrategy.PRIMARY.value,
+        help="多人场景下运动包络框的主体选择策略（primary / union / index）",
+    )
+    gif_parser.add_argument(
+        "--crop-target-index",
+        type=int,
+        default=1,
+        help="在 --crop-strategy index 模式下选择从左到右第 N 个人（1-based，默认 1）",
+    )
+    gif_parser.add_argument(
+        "--fps",
+        type=int,
+        default=None,
+        help="动图输出帧率（1 ~ 60，默认 15）",
+    )
+    gif_parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=None,
+        help="单个动图最大时长（秒，默认 4.0）",
+    )
+    gif_parser.add_argument(
+        "--max-size-mb",
+        type=float,
+        default=None,
+        help="可选单个动图体积上限（MB，默认不限制画质优先；传入如 5.0 时超限自动降级）",
+    )
+    gif_parser.add_argument(
+        "--max-width",
+        type=int,
+        default=None,
+        help="动图输出画布最大宽度上限（像素，默认 640）",
+    )
+    gif_parser.add_argument(
+        "--max-height",
+        type=int,
+        default=None,
+        help="动图输出画布最大高度上限（像素，默认 640）",
+    )
+    gif_parser.add_argument(
+        "--use-ai",
+        action="store_true",
+        help="启用本地 ONNX 主体检测辅助运动包络框定位与筛选",
+    )
+    gif_parser.add_argument(
+        "--subjects",
+        default=None,
+        help="可选高级主体覆盖（默认统一筛选 human,animal 人物与动物；如需纯风景或全部可传 scenery / all，指定后自动启用 AI）",
+    )
+    gif_parser.add_argument(
+        "--models-dir",
+        default="models",
+        help="本地 ONNX 模型目录（默认 models）",
+    )
+    gif_parser.add_argument(
+        "--device",
+        choices=[item.value for item in DevicePreference],
+        default=None,
+        help="ONNX 推理设备偏好（auto / cpu / cuda / dml / coreml）",
+    )
+    gif_parser.add_argument(
+        "--max-export",
+        type=int,
+        default=None,
+        help="最多导出的动图个数（正整数）",
+    )
+    gif_parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="不在输出目录生成 gif_manifest.json 清单文件",
+    )
+    gif_parser.add_argument(
+        "--log-level",
+        default=None,
+        help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
+    )
+
     return parser
 
 
@@ -353,6 +501,12 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["dedup_threshold"] = args.dedup_threshold
     if args.subjects is not None:
         selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
+    elif args.config is None:
+        # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
+        selection_updates["subject_categories"] = (
+            SubjectCategory.HUMAN,
+            SubjectCategory.ANIMAL,
+        )
 
     if selection_updates:
         config = replace(
@@ -471,6 +625,109 @@ def _handle_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_extract_gif(args: argparse.Namespace) -> int:
+    """执行 extract-gif 动图表情包提取子命令（FFmpeg 两遍调色板 + 三层动态裁剪）。"""
+    config = AppConfig.from_yaml(args.config) if args.config else AppConfig()
+
+    selection_updates: dict[str, object] = {}
+    if args.start is not None:
+        selection_updates["start_sec"] = args.start
+    if args.end is not None:
+        selection_updates["end_sec"] = args.end
+    if args.subjects is not None:
+        selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
+    elif args.config is None:
+        # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
+        selection_updates["subject_categories"] = (
+            SubjectCategory.HUMAN,
+            SubjectCategory.ANIMAL,
+        )
+    if selection_updates:
+        config = replace(
+            config,
+            selection=replace(config.selection, **selection_updates),  # type: ignore[arg-type]
+        )
+
+    export_updates: dict[str, object] = {}
+    if args.animated_format is not None:
+        export_updates["animated_format"] = AnimatedFormat(args.animated_format)
+    if args.crop_mode is not None:
+        export_updates["gif_crop_mode"] = GifCropMode(args.crop_mode)
+    if args.crop_padding is not None:
+        export_updates["crop_padding_ratio"] = args.crop_padding
+    if args.fps is not None:
+        export_updates["gif_fps"] = args.fps
+    if args.max_duration is not None:
+        export_updates["gif_max_duration_sec"] = args.max_duration
+    if args.max_size_mb is not None:
+        export_updates["gif_max_size_mb"] = args.max_size_mb
+    if args.max_width is not None:
+        export_updates["gif_max_width"] = args.max_width
+    if args.max_height is not None:
+        export_updates["gif_max_height"] = args.max_height
+    if export_updates:
+        config = replace(
+            config,
+            export=replace(config.export, **export_updates),  # type: ignore[arg-type]
+        )
+
+    if args.device is not None:
+        config = replace(config, device_preference=DevicePreference(args.device))
+
+    effective_log_level = args.log_level if args.log_level is not None else config.log_level
+    setup_logging(level=effective_log_level)
+
+    subject_analyzer = None
+    ai_enabled = bool(args.use_ai or args.subjects is not None)
+    if ai_enabled:
+        resolved_subjects = set(config.selection.resolved_subject_categories)
+        require_tagger = (
+            SubjectCategory.ANIMAL in resolved_subjects
+            or SubjectCategory.SCENERY in resolved_subjects
+        )
+        manager = ModelManager(models_dir=args.models_dir)
+        subject_analyzer = OnnxSubjectAnalyzer.from_model_manager(
+            manager,
+            device_preference=config.device_preference,
+            require_tagger=require_tagger,
+        )
+
+    report = run_gif_pipeline(
+        args.video,
+        config=config,
+        output_dir=args.output_dir,
+        subject_analyzer=subject_analyzer,
+        aspect_ratio=args.aspect_ratio,
+        crop_padding=args.crop_padding,
+        crop_mode=config.export.gif_crop_mode,
+        target_strategy=CropTargetStrategy(args.crop_strategy),
+        target_index=args.crop_target_index,
+        single_clip=bool(args.single_clip),
+        max_exports=args.max_export,
+        write_manifest=not args.no_manifest,
+    )
+
+    print("动图提取完成：")
+    print(f"  - 来源视频 : {report.source_video}")
+    print(
+        f"  - 原片规格 : {report.video_width}x{report.video_height} "
+        f"@ {report.video_fps:.2f} fps ({report.video_duration_sec:.2f}s)"
+    )
+    print(
+        f"  - 候选片段 : {report.candidate_clip_count} 个"
+        + (
+            f"（AI 主体过滤 {report.subject_filtered_count} 个）"
+            if ai_enabled
+            else ""
+        )
+    )
+    print(f"  - 导出动图 : {report.exported_count} 个（格式: {config.export.animated_format.value}）")
+    print(f"  - 输出目录 : {report.output_dir}")
+    if report.manifest_path is not None:
+        print(f"  - 清单文件 : {report.manifest_path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口函数，返回进程退出码（0 表示成功，非 0 表示失败）。"""
     parser = build_parser()
@@ -483,6 +740,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_models(args)
         if args.command == "extract":
             return _handle_extract(args)
+        if args.command == "extract-gif":
+            return _handle_extract_gif(args)
         parser.error(f"未知子命令: {args.command}")
         return 2
     except AnimeMemeError as exc:
