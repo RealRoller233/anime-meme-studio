@@ -53,6 +53,7 @@ class ExportedCandidate:
     detections: tuple[dict[str, Any], ...] = ()
     top_tags: tuple[tuple[str, float], ...] = ()
     crop_region: dict[str, Any] | None = None
+    expression: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 manifest.json 的字典。"""
@@ -88,6 +89,8 @@ class ExportedCandidate:
             }
         if self.crop_region is not None:
             data["crop_region"] = self.crop_region
+        if self.expression is not None:
+            data["expression"] = self.expression
         return data
 
 

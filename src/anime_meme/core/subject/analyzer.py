@@ -245,13 +245,14 @@ def classify_subject_from_signals(
     if primary is not None and primary in matched:
         matched = [primary] + [cat for cat in matched if cat is not primary]
 
-    sorted_tags = tuple(
+    all_sorted_tags = tuple(
         sorted(
             ((str(k), float(v)) for k, v in tags.items()),
             key=lambda item: item[1],
             reverse=True,
-        )[:top_k_tags]
+        )
     )
+    sorted_tags = all_sorted_tags[:top_k_tags]
 
     return FrameSubjectAnalysis(
         primary_category=primary,
@@ -260,6 +261,7 @@ def classify_subject_from_signals(
         front_face_score=front_face_score,
         detections=tuple(resolved_detections),
         top_tags=sorted_tags,
+        tag_scores=all_sorted_tags,
     )
 
 

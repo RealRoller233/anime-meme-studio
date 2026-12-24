@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,12 @@ from anime_meme.core.cropping import (
 from anime_meme.core.encoding import encode_animated_frames
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
+from anime_meme.core.scoring import (
+    EmotionCategory,
+    ExpressionScore,
+    aggregate_clip_expression,
+    evaluate_expression_from_analysis,
+)
 from anime_meme.core.subject import (
     FrameSubjectAnalysis,
     SubjectAnalyzerProtocol,
@@ -73,6 +80,7 @@ class ExportedGifCandidate:
     dynamic_crop: dict[str, Any]
     primary_subject: str | None = None
     matched_subjects: tuple[str, ...] = ()
+    expression: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 gif_manifest.json 的字典。"""
@@ -97,6 +105,8 @@ class ExportedGifCandidate:
                 "primary_subject": self.primary_subject,
                 "matched_subjects": list(self.matched_subjects),
             }
+        if self.expression is not None:
+            data["expression"] = self.expression
         return data
 
 
@@ -153,12 +163,28 @@ def _sample_keyframe_indices(total_frames: int, max_samples: int = 5) -> list[in
     return sorted({int(i) for i in np.linspace(0, total_frames - 1, max_samples)})
 
 
+@dataclass(frozen=True)
+class _RankedGifSegment:
+    """开启 max_exports 且启用 AI 评分时的轻量待编码动图元数据（不持有图像帧数组）。"""
+
+    scene_index: int
+    start_sec: float
+    end_sec: float
+    primary_subject: str | None
+    matched_subjects: tuple[str, ...]
+    frame_detections: tuple[tuple[SubjectDetection, ...], ...]
+    expression_score: ExpressionScore
+    has_front_face: bool
+    front_face_score: float
+
+
 def run_gif_pipeline(
     video_path: str | Path,
     *,
     config: AppConfig | None = None,
     output_dir: str | Path | None = None,
     subject_analyzer: SubjectAnalyzerProtocol | None = None,
+    emotions: Sequence[EmotionCategory] | None = None,
     aspect_ratio: str | None = None,
     crop_padding: float | None = None,
     crop_mode: GifCropMode | None = None,
@@ -258,144 +284,301 @@ def run_gif_pipeline(
     used_file_names: set[str] = set()
     evaluated_clip_count = 0
 
-    for clip in clips:
-        if max_exports is not None and len(exported_items) >= max_exports:
-            break
-
-        decoded_frames = list(
-            iter_video_frames(
-                metadata.path,
-                start_sec=clip.start_sec,
-                end_sec=clip.end_sec,
-                sample_fps=float(exp.gif_fps),
-            )
+    def _encode_segment(
+        scene_index: int,
+        seg_frames: Sequence[np.ndarray],
+        seg_start_sec: float,
+        seg_end_sec: float,
+        frame_detections: Sequence[Sequence[SubjectDetection]] | None,
+        clip_primary_subject: str | None,
+        clip_matched_subjects: tuple[str, ...],
+        clip_expression: ExpressionScore | None,
+    ) -> ExportedGifCandidate:
+        src_h, src_w = seg_frames[0].shape[:2]
+        envelope = compute_motion_envelope(
+            seg_frames,
+            frame_detections=frame_detections,
+            target_strategy=target_strategy,
+            target_index=target_index,
+            auto_merge_interactive=True,
         )
-        if len(decoded_frames) < 2:
-            continue
+        plan = plan_dynamic_gif_crop(
+            envelope,
+            src_w,
+            src_h,
+            export_profile=exp,
+            aspect_ratio=aspect_ratio,
+            padding_ratio=crop_padding,
+            crop_mode=crop_mode,
+        )
+        # 仅在原分辨率上裁剪（保留全清晰度），最终缩放交由 FFmpeg scale=...:flags=lanczos 一步完成
+        cropped_frames = [
+            apply_crop(
+                frame,
+                plan.crop_region,
+                padding_fill_mode=plan.output_canvas.padding_fill_mode,
+            )
+            for frame in seg_frames
+        ]
 
-        raw_frames = [f.rgb for f in decoded_frames]
-        raw_timestamps = [f.timestamp_sec for f in decoded_frames]
+        start_ms = int(round(seg_start_sec * 1000))
+        end_ms = int(round(seg_end_sec * 1000))
+        base_name = f"{safe_stem}_s{scene_index:03d}_{start_ms:07d}_{end_ms:07d}"
+        file_name = f"{base_name}.{ext}"
+        suffix = 2
+        while file_name in used_file_names:
+            file_name = f"{base_name}_p{suffix}.{ext}"
+            suffix += 1
+        used_file_names.add(file_name)
+        out_path = target_dir / file_name
 
-        # 帧级硬切二次守门：自动选段模式下若片段内仍暗藏硬切，当场劈开成纯净单镜头子段
-        if single_clip:
-            pure_segments = [(raw_frames, raw_timestamps)]
-        else:
+        exported = encode_animated_frames(
+            cropped_frames,
+            out_path,
+            profile=exp,
+            fps=float(exp.gif_fps),
+            target_size=(plan.output_canvas.width, plan.output_canvas.height),
+        )
+        return ExportedGifCandidate(
+            file_name=file_name,
+            file_path=exported.path,
+            scene_index=scene_index,
+            start_sec=seg_start_sec,
+            end_sec=seg_end_sec,
+            duration_sec=exported.duration_sec,
+            fps=exported.fps,
+            frame_count=exported.frame_count,
+            width=exported.width,
+            height=exported.height,
+            format=exported.format.value,
+            file_size_bytes=exported.file_size_bytes,
+            degraded_steps=exported.degraded_steps,
+            dynamic_crop=plan.to_dict(),
+            primary_subject=clip_primary_subject,
+            matched_subjects=clip_matched_subjects,
+            expression=clip_expression.to_dict() if clip_expression is not None else None,
+        )
+
+    def _analyze_segment_ai(
+        seg_frames: Sequence[np.ndarray],
+    ) -> tuple[
+        tuple[tuple[SubjectDetection, ...], ...],
+        str | None,
+        tuple[str, ...],
+        ExpressionScore,
+        bool,
+        float,
+    ] | None:
+        assert subject_analyzer is not None
+        key_indices = _sample_keyframe_indices(len(seg_frames), max_samples=5)
+        analyses: list[FrameSubjectAnalysis] = [
+            subject_analyzer.analyze(seg_frames[idx]) for idx in key_indices
+        ]
+        matched_analyses = [a for a in analyses if a.matches_profile(sel)]
+        if not matched_analyses:
+            return None
+
+        frame_expr_scores = [
+            evaluate_expression_from_analysis(a, sel) for a in matched_analyses
+        ]
+        clip_expression = aggregate_clip_expression(frame_expr_scores, sel)
+        if not clip_expression.matches_emotions(emotions):
+            return None
+
+        frame_detections = tuple(tuple(a.detections) for a in analyses)
+        best_analysis = max(
+            matched_analyses,
+            key=lambda a: (1 if a.has_front_face else 0, a.front_face_score, len(a.detections)),
+        )
+        clip_primary_subject = (
+            best_analysis.primary_category.value
+            if best_analysis.primary_category is not None
+            else None
+        )
+        all_cats: list[str] = []
+        for a in matched_analyses:
+            for cat in a.matched_categories:
+                if cat.value not in all_cats:
+                    all_cats.append(cat.value)
+        return (
+            frame_detections,
+            clip_primary_subject,
+            tuple(all_cats),
+            clip_expression,
+            best_analysis.has_front_face,
+            best_analysis.front_face_score,
+        )
+
+    # 启用 AI 且设有 max_exports（非 single_clip）时：先轻量评分精排，再流式重解 Top-K 编码，严禁缓存视频帧
+    rank_before_encode = (
+        subject_analyzer is not None
+        and max_exports is not None
+        and not single_clip
+        and len(clips) > 1
+    )
+
+    if rank_before_encode:
+        ranked_segments: list[_RankedGifSegment] = []
+        for clip in clips:
+            decoded_frames = list(
+                iter_video_frames(
+                    metadata.path,
+                    start_sec=clip.start_sec,
+                    end_sec=clip.end_sec,
+                    sample_fps=float(exp.gif_fps),
+                )
+            )
+            if len(decoded_frames) < 2:
+                continue
+            raw_frames = [f.rgb for f in decoded_frames]
+            raw_timestamps = [f.timestamp_sec for f in decoded_frames]
             pure_segments = split_frames_on_hard_cuts(
                 raw_frames,
                 raw_timestamps,
                 trim_edge_frames=1,
                 min_frames=min_sub_frames,
             )
-
-        for seg_frames, seg_timestamps in pure_segments:
-            if max_exports is not None and len(exported_items) >= max_exports:
-                break
-            if len(seg_frames) < 2:
-                continue
-
-            evaluated_clip_count += 1
-            seg_start_sec = seg_timestamps[0]
-            seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
-
-            # 可选：在片段的少量均匀代表帧上跑 AI 主体筛选与定位
-            frame_detections: list[tuple[SubjectDetection, ...]] | None = None
-            clip_primary_subject: str | None = None
-            clip_matched_subjects: tuple[str, ...] = ()
-
-            if subject_analyzer is not None:
-                key_indices = _sample_keyframe_indices(len(seg_frames), max_samples=5)
-                analyses: list[FrameSubjectAnalysis] = [
-                    subject_analyzer.analyze(seg_frames[idx]) for idx in key_indices
-                ]
-                matched_analyses = [a for a in analyses if a.matches_profile(sel)]
-                if not matched_analyses:
+            for seg_frames, seg_timestamps in pure_segments:
+                if len(seg_frames) < 2:
+                    continue
+                evaluated_clip_count += 1
+                ai_res = _analyze_segment_ai(seg_frames)
+                if ai_res is None:
                     subject_filtered_count += 1
                     continue
+                (
+                    frame_dets,
+                    p_subj,
+                    m_subjs,
+                    clip_expr,
+                    has_face,
+                    face_score,
+                ) = ai_res
+                seg_start_sec = seg_timestamps[0]
+                seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
+                ranked_segments.append(
+                    _RankedGifSegment(
+                        scene_index=clip.scene_index,
+                        start_sec=seg_start_sec,
+                        end_sec=seg_end_sec,
+                        primary_subject=p_subj,
+                        matched_subjects=m_subjs,
+                        frame_detections=frame_dets,
+                        expression_score=clip_expr,
+                        has_front_face=has_face,
+                        front_face_score=face_score,
+                    )
+                )
 
-                frame_detections = [a.detections for a in analyses]
-                # 汇总主类别（优先有清晰正脸的帧）与命中标签集合
-                best_analysis = max(
-                    matched_analyses,
-                    key=lambda a: (1 if a.has_front_face else 0, a.front_face_score, len(a.detections)),
-                )
-                clip_primary_subject = (
-                    best_analysis.primary_category.value
-                    if best_analysis.primary_category is not None
-                    else None
-                )
-                all_cats: list[str] = []
-                for a in matched_analyses:
-                    for cat in a.matched_categories:
-                        if cat.value not in all_cats:
-                            all_cats.append(cat.value)
-                clip_matched_subjects = tuple(all_cats)
+        assert max_exports is not None
+        if len(ranked_segments) > max_exports:
+            ranked_segments.sort(
+                key=lambda seg: (
+                    seg.expression_score.match_score * 0.65
+                    + (0.20 if seg.has_front_face else 0.0)
+                    + seg.front_face_score * 0.10
+                    + min(0.05, seg.expression_score.dynamic_contrast * 0.1),
+                ),
+                reverse=True,
+            )
+            ranked_segments = ranked_segments[:max_exports]
+            ranked_segments.sort(key=lambda seg: seg.start_sec)
 
-            # 三层动态裁剪：MotionEnvelope -> CropRegion -> OutputCanvas（含人宠互动自动合框）
-            src_h, src_w = seg_frames[0].shape[:2]
-            envelope = compute_motion_envelope(
-                seg_frames,
-                frame_detections=frame_detections,
-                target_strategy=target_strategy,
-                target_index=target_index,
-                auto_merge_interactive=True,
-            )
-            plan = plan_dynamic_gif_crop(
-                envelope,
-                src_w,
-                src_h,
-                export_profile=exp,
-                aspect_ratio=aspect_ratio,
-                padding_ratio=crop_padding,
-                crop_mode=crop_mode,
-            )
-            # 仅在原分辨率上裁剪（保留全清晰度），最终缩放交由 FFmpeg scale=...:flags=lanczos 一步完成
-            cropped_frames = [
-                apply_crop(
-                    frame,
-                    plan.crop_region,
-                    padding_fill_mode=plan.output_canvas.padding_fill_mode,
+        for seg in ranked_segments:
+            re_frames = [
+                f.rgb
+                for f in iter_video_frames(
+                    metadata.path,
+                    start_sec=seg.start_sec,
+                    end_sec=seg.end_sec,
+                    sample_fps=float(exp.gif_fps),
                 )
-                for frame in seg_frames
             ]
-
-            start_ms = int(round(seg_start_sec * 1000))
-            end_ms = int(round(seg_end_sec * 1000))
-            base_name = f"{safe_stem}_s{clip.scene_index:03d}_{start_ms:07d}_{end_ms:07d}"
-            file_name = f"{base_name}.{ext}"
-            suffix = 2
-            while file_name in used_file_names:
-                file_name = f"{base_name}_p{suffix}.{ext}"
-                suffix += 1
-            used_file_names.add(file_name)
-            out_path = target_dir / file_name
-
-            exported = encode_animated_frames(
-                cropped_frames,
-                out_path,
-                profile=exp,
-                fps=float(exp.gif_fps),
-                target_size=(plan.output_canvas.width, plan.output_canvas.height),
-            )
+            if len(re_frames) < 2:
+                continue
             exported_items.append(
-                ExportedGifCandidate(
-                    file_name=file_name,
-                    file_path=exported.path,
-                    scene_index=clip.scene_index,
-                    start_sec=seg_start_sec,
-                    end_sec=seg_end_sec,
-                    duration_sec=exported.duration_sec,
-                    fps=exported.fps,
-                    frame_count=exported.frame_count,
-                    width=exported.width,
-                    height=exported.height,
-                    format=exported.format.value,
-                    file_size_bytes=exported.file_size_bytes,
-                    degraded_steps=exported.degraded_steps,
-                    dynamic_crop=plan.to_dict(),
-                    primary_subject=clip_primary_subject,
-                    matched_subjects=clip_matched_subjects,
+                _encode_segment(
+                    seg.scene_index,
+                    re_frames,
+                    seg.start_sec,
+                    seg.end_sec,
+                    seg.frame_detections,
+                    seg.primary_subject,
+                    seg.matched_subjects,
+                    seg.expression_score,
                 )
             )
+    else:
+        for clip in clips:
+            if max_exports is not None and len(exported_items) >= max_exports:
+                break
+
+            decoded_frames = list(
+                iter_video_frames(
+                    metadata.path,
+                    start_sec=clip.start_sec,
+                    end_sec=clip.end_sec,
+                    sample_fps=float(exp.gif_fps),
+                )
+            )
+            if len(decoded_frames) < 2:
+                continue
+
+            raw_frames = [f.rgb for f in decoded_frames]
+            raw_timestamps = [f.timestamp_sec for f in decoded_frames]
+
+            # 帧级硬切二次守门：自动选段模式下若片段内仍暗藏硬切，当场劈开成纯净单镜头子段
+            if single_clip:
+                pure_segments = [(raw_frames, raw_timestamps)]
+            else:
+                pure_segments = split_frames_on_hard_cuts(
+                    raw_frames,
+                    raw_timestamps,
+                    trim_edge_frames=1,
+                    min_frames=min_sub_frames,
+                )
+
+            for seg_frames, seg_timestamps in pure_segments:
+                if max_exports is not None and len(exported_items) >= max_exports:
+                    break
+                if len(seg_frames) < 2:
+                    continue
+
+                evaluated_clip_count += 1
+                seg_start_sec = seg_timestamps[0]
+                seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
+
+                frame_detections: Sequence[Sequence[SubjectDetection]] | None = None
+                clip_primary_subject: str | None = None
+                clip_matched_subjects: tuple[str, ...] = ()
+                clip_expression: ExpressionScore | None = None
+
+                if subject_analyzer is not None:
+                    ai_res = _analyze_segment_ai(seg_frames)
+                    if ai_res is None:
+                        subject_filtered_count += 1
+                        continue
+                    (
+                        frame_detections,
+                        clip_primary_subject,
+                        clip_matched_subjects,
+                        clip_expression,
+                        _has_face,
+                        _face_score,
+                    ) = ai_res
+
+                exported_items.append(
+                    _encode_segment(
+                        clip.scene_index,
+                        seg_frames,
+                        seg_start_sec,
+                        seg_end_sec,
+                        frame_detections,
+                        clip_primary_subject,
+                        clip_matched_subjects,
+                        clip_expression,
+                    )
+                )
 
     manifest_path: Path | None = (target_dir / "gif_manifest.json") if write_manifest else None
     report = GifPipelineReport(
