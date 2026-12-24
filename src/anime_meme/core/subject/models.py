@@ -102,7 +102,8 @@ class FrameSubjectAnalysis:
         has_front_face: 是否检测到清晰动漫正脸。
         front_face_score: 画面中最高置信度正脸得分（0.0 ~ 1.0）。
         detections: 原图坐标下的全部检测框列表（供裁剪模块直接复用）。
-        top_tags: 多标签模型输出的高置信度标签元组 ``(tag_name, score)``。
+        top_tags: 多标签模型输出的高置信度标签元组 ``(tag_name, score)``（用于清单展示）。
+        tag_scores: 多标签模型输出的完整候选标签得分元组（避免截断丢失表情标签）。
     """
 
     primary_category: SubjectCategory | None
@@ -111,6 +112,7 @@ class FrameSubjectAnalysis:
     front_face_score: float
     detections: tuple[SubjectDetection, ...]
     top_tags: tuple[tuple[str, float], ...] = ()
+    tag_scores: tuple[tuple[str, float], ...] = ()
 
     def matches_profile(self, profile: SelectionProfile) -> bool:
         """判断该帧是否命中用户 ``SelectionProfile.subject_categories`` 多选要求。"""

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,11 @@ from anime_meme.core.encoding.image_encoder import save_static_image
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.pipeline.models import ExportedCandidate, MvpPipelineReport
+from anime_meme.core.scoring import (
+    EmotionCategory,
+    ExpressionScore,
+    evaluate_expression_from_analysis,
+)
 from anime_meme.core.subject.analyzer import SubjectAnalyzerProtocol
 from anime_meme.core.subject.models import FrameSubjectAnalysis
 from anime_meme.core.video.reader import iter_frames_at_timestamps, probe_video
@@ -71,6 +77,7 @@ def run_mvp_pipeline(
     sampling_config: SamplingConfig | None = None,
     subject_analyzer: SubjectAnalyzerProtocol | None = None,
     crop_config: StaticCropConfig | None = None,
+    emotions: Sequence[EmotionCategory] | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
 ) -> MvpPipelineReport:
@@ -185,6 +192,7 @@ def run_mvp_pipeline(
         pending: _PendingExportMeta,
         hq_rgb: object,
         analysis: FrameSubjectAnalysis | None,
+        expression_score: ExpressionScore | None = None,
         crop_region: CropRegion | None = None,
         suffix: str = "",
     ) -> ExportedCandidate:
@@ -209,6 +217,10 @@ def run_mvp_pipeline(
             if analysis.primary_category is not None:
                 png_metadata["primary_subject"] = analysis.primary_category.value
             png_metadata["has_front_face"] = "true" if analysis.has_front_face else "false"
+        if expression_score is not None:
+            png_metadata["expression_intensity"] = f"{expression_score.intensity:.4f}"
+            png_metadata["expression_match"] = f"{expression_score.match_score:.4f}"
+            png_metadata["primary_emotion"] = expression_score.primary_emotion.value
 
         img_to_save = hq_rgb
         if crop_region is not None:
@@ -263,16 +275,20 @@ def run_mvp_pipeline(
             ),
             top_tags=analysis.top_tags if analysis is not None else (),
             crop_region=crop_region.to_dict() if crop_region is not None else None,
+            expression=expression_score.to_dict() if expression_score is not None else None,
         )
 
     def _export_frame_with_crop(
         pending: _PendingExportMeta,
         hq_rgb: object,
         analysis: FrameSubjectAnalysis | None,
+        expression_score: ExpressionScore | None = None,
     ) -> int:
         """按 crop_config 导出一帧的 0/1/N 张图，返回因严格目标未命中而跳过的计数。"""
         if crop_config is None:
-            exported_items.append(_export_one(pending, hq_rgb, analysis))
+            exported_items.append(
+                _export_one(pending, hq_rgb, analysis, expression_score=expression_score)
+            )
             return 0
 
         hq_h, hq_w = hq_rgb.shape[:2]  # type: ignore[attr-defined]
@@ -285,7 +301,14 @@ def run_mvp_pipeline(
         for region in regions:
             suffix = f"_{region.target_label}" if multi else ""
             exported_items.append(
-                _export_one(pending, hq_rgb, analysis, crop_region=region, suffix=suffix)
+                _export_one(
+                    pending,
+                    hq_rgb,
+                    analysis,
+                    expression_score=expression_score,
+                    crop_region=region,
+                    suffix=suffix,
+                )
             )
             if max_exports is not None and len(exported_items) >= max_exports:
                 break
@@ -301,43 +324,60 @@ def run_mvp_pipeline(
                 if max_exports is not None and len(exported_items) >= max_exports:
                     break
         elif max_exports is None:
-            # 无需按上限重排时：流式边做 AI 主体过滤与裁剪边落盘，零图像数组累积
+            # 无需按上限重排时：流式边做 AI 主体+表情过滤与裁剪边落盘，零图像数组累积
             for pending, hq_frame in zip(pending_exports, hq_frames):
                 analysis = subject_analyzer.analyze(hq_frame.rgb)
                 if not analysis.matches_profile(effective_config.selection):
+                    subject_filtered_count += 1
+                    continue
+                expr_score = evaluate_expression_from_analysis(
+                    analysis, effective_config.selection
+                )
+                if not expr_score.matches_emotions(emotions):
                     subject_filtered_count += 1
                     continue
                 subject_filtered_count += _export_frame_with_crop(
-                    pending, hq_frame.rgb, analysis
+                    pending, hq_frame.rgb, analysis, expression_score=expr_score
                 )
         else:
-            # 启用 AI 且设有 max_exports 时：仅缓存轻量元数据，优先保留清晰正脸与高清晰帧
-            matched_records: list[tuple[_PendingExportMeta, FrameSubjectAnalysis]] = []
+            # 启用 AI 且设有 max_exports 时：仅缓存轻量元数据，按表情偏好匹配 + 正脸清晰度综合精排
+            matched_records: list[
+                tuple[_PendingExportMeta, FrameSubjectAnalysis, ExpressionScore]
+            ] = []
             for pending, hq_frame in zip(pending_exports, hq_frames):
                 analysis = subject_analyzer.analyze(hq_frame.rgb)
                 if not analysis.matches_profile(effective_config.selection):
                     subject_filtered_count += 1
                     continue
-                matched_records.append((pending, analysis))
+                expr_score = evaluate_expression_from_analysis(
+                    analysis, effective_config.selection
+                )
+                if not expr_score.matches_emotions(emotions):
+                    subject_filtered_count += 1
+                    continue
+                matched_records.append((pending, analysis, expr_score))
 
             if len(matched_records) > max_exports:
                 matched_records.sort(
-                    key=lambda pair: (
-                        1 if pair[1].has_front_face else 0,
-                        pair[1].front_face_score,
-                        pair[0].sharpness,
+                    key=lambda triple: (
+                        triple[2].match_score * 0.60
+                        + (0.25 if triple[1].has_front_face else 0.0)
+                        + triple[1].front_face_score * 0.15,
+                        triple[0].sharpness,
                     ),
                     reverse=True,
                 )
                 matched_records = matched_records[:max_exports]
-                matched_records.sort(key=lambda pair: pair[0].timestamp_sec)
+                matched_records.sort(key=lambda triple: triple[0].timestamp_sec)
 
             if matched_records:
-                final_timestamps = [pair[0].timestamp_sec for pair in matched_records]
+                final_timestamps = [triple[0].timestamp_sec for triple in matched_records]
                 final_frames = iter_frames_at_timestamps(metadata.path, final_timestamps)
-                for (pending, analysis), hq_frame in zip(matched_records, final_frames):
+                for (pending, analysis, expr_score), hq_frame in zip(
+                    matched_records, final_frames
+                ):
                     subject_filtered_count += _export_frame_with_crop(
-                        pending, hq_frame.rgb, analysis
+                        pending, hq_frame.rgb, analysis, expression_score=expr_score
                     )
                     if len(exported_items) >= max_exports:
                         break

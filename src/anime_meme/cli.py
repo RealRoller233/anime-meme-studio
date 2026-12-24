@@ -17,10 +17,12 @@ from dataclasses import replace
 from anime_meme import __version__
 from anime_meme.core.anime_ai import BUILTIN_MODELS, ModelManager
 from anime_meme.core.config import (
+    EXPRESSION_PRESET_VALUES,
     AnalysisPreset,
     AnimatedFormat,
     AppConfig,
     DevicePreference,
+    ExpressionPreset,
     GifCropMode,
     ImageFormat,
     SubjectCategory,
@@ -30,6 +32,7 @@ from anime_meme.core.env_check import check_environment
 from anime_meme.core.exceptions import AnimeMemeError, ConfigError
 from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_gif_pipeline, run_mvp_pipeline
+from anime_meme.core.scoring import parse_emotion_categories
 from anime_meme.core.subject import OnnxSubjectAnalyzer
 from anime_meme.core.vision.models import SamplingConfig
 
@@ -208,6 +211,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--subjects",
         default=None,
         help="多选素材主体类别（逗号分隔：human,animal,scenery 或 all；指定后自动启用 AI 筛选）",
+    )
+    extract_parser.add_argument(
+        "--expression-preset",
+        choices=[item.value for item in ExpressionPreset],
+        default=None,
+        help="表情夸张度偏好三档快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺），绝不修改原图",
+    )
+    extract_parser.add_argument(
+        "--expression-preference",
+        type=float,
+        default=None,
+        help="表情夸张度连续偏好值（0.0=极平静 ~ 1.0=极夸张，优先级高于 --expression-preset）",
+    )
+    extract_parser.add_argument(
+        "--emotions",
+        default=None,
+        help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
     )
     extract_parser.add_argument(
         "--models-dir",
@@ -394,6 +414,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选高级主体覆盖（默认统一筛选 human,animal 人物与动物；如需纯风景或全部可传 scenery / all，指定后自动启用 AI）",
     )
     gif_parser.add_argument(
+        "--expression-preset",
+        choices=[item.value for item in ExpressionPreset],
+        default=None,
+        help="表情夸张度偏好三档快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺），绝不修改原图",
+    )
+    gif_parser.add_argument(
+        "--expression-preference",
+        type=float,
+        default=None,
+        help="表情夸张度连续偏好值（0.0=极平静 ~ 1.0=极夸张，优先级高于 --expression-preset）",
+    )
+    gif_parser.add_argument(
+        "--emotions",
+        default=None,
+        help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
+    )
+    gif_parser.add_argument(
         "--models-dir",
         default="models",
         help="本地 ONNX 模型目录（默认 models）",
@@ -501,12 +538,15 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["dedup_threshold"] = args.dedup_threshold
     if args.subjects is not None:
         selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
-    elif args.config is None:
-        # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
-        selection_updates["subject_categories"] = (
-            SubjectCategory.HUMAN,
-            SubjectCategory.ANIMAL,
-        )
+    if args.expression_preset is not None:
+        preset_enum = ExpressionPreset(args.expression_preset)
+        selection_updates["expression_preset"] = preset_enum
+        selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
+    if args.expression_preference is not None:
+        selection_updates["expression_preference"] = args.expression_preference
+    parsed_emotions = (
+        parse_emotion_categories(args.emotions) if args.emotions is not None else None
+    )
 
     if selection_updates:
         config = replace(
@@ -572,16 +612,23 @@ def _handle_extract(args: argparse.Namespace) -> int:
         )
 
     subject_analyzer = None
+    expression_requested = bool(
+        args.expression_preset is not None
+        or args.expression_preference is not None
+        or parsed_emotions is not None
+    )
     ai_enabled = bool(
         args.use_ai
         or args.subjects is not None
         or args.crop_subject
         or args.crop_strategy is not None
+        or expression_requested
     )
     if ai_enabled:
         resolved_subjects = set(config.selection.resolved_subject_categories)
         require_tagger = (
-            SubjectCategory.ANIMAL in resolved_subjects
+            expression_requested
+            or SubjectCategory.ANIMAL in resolved_subjects
             or SubjectCategory.SCENERY in resolved_subjects
         )
         manager = ModelManager(models_dir=args.models_dir)
@@ -598,6 +645,7 @@ def _handle_extract(args: argparse.Namespace) -> int:
         sampling_config=sampling_config,
         subject_analyzer=subject_analyzer,
         crop_config=crop_config,
+        emotions=parsed_emotions,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
@@ -642,6 +690,15 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
             SubjectCategory.HUMAN,
             SubjectCategory.ANIMAL,
         )
+    if args.expression_preset is not None:
+        preset_enum = ExpressionPreset(args.expression_preset)
+        selection_updates["expression_preset"] = preset_enum
+        selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
+    if args.expression_preference is not None:
+        selection_updates["expression_preference"] = args.expression_preference
+    parsed_emotions = (
+        parse_emotion_categories(args.emotions) if args.emotions is not None else None
+    )
     if selection_updates:
         config = replace(
             config,
@@ -678,11 +735,17 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
     setup_logging(level=effective_log_level)
 
     subject_analyzer = None
-    ai_enabled = bool(args.use_ai or args.subjects is not None)
+    expression_requested = bool(
+        args.expression_preset is not None
+        or args.expression_preference is not None
+        or parsed_emotions is not None
+    )
+    ai_enabled = bool(args.use_ai or args.subjects is not None or expression_requested)
     if ai_enabled:
         resolved_subjects = set(config.selection.resolved_subject_categories)
         require_tagger = (
-            SubjectCategory.ANIMAL in resolved_subjects
+            expression_requested
+            or SubjectCategory.ANIMAL in resolved_subjects
             or SubjectCategory.SCENERY in resolved_subjects
         )
         manager = ModelManager(models_dir=args.models_dir)
@@ -697,6 +760,7 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         config=config,
         output_dir=args.output_dir,
         subject_analyzer=subject_analyzer,
+        emotions=parsed_emotions,
         aspect_ratio=args.aspect_ratio,
         crop_padding=args.crop_padding,
         crop_mode=config.export.gif_crop_mode,

@@ -19,6 +19,7 @@ from anime_meme.cli import main as cli_main
 from anime_meme.core.config import (
     AnalysisPreset,
     AppConfig,
+    ExpressionPreset,
     ImageFormat,
     MediaExportProfile,
     SelectionProfile,
@@ -26,6 +27,7 @@ from anime_meme.core.config import (
 )
 from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.pipeline import run_mvp_pipeline
+from anime_meme.core.scoring import EmotionCategory
 from anime_meme.core.subject import (
     BoundingBox,
     FrameSubjectAnalysis,
@@ -377,3 +379,100 @@ def test_mvp_pipeline_smart_crop_custom_ratio_and_each_strategy(
     assert rep_each.exported_count >= 2
     labels = {item.crop_region["target_label"] for item in rep_each.items if item.crop_region}
     assert {"person_1", "person_2"}.issubset(labels)
+
+
+def test_mvp_pipeline_ranks_by_expression_preference_low_vs_high(
+    tmp_path: Path,
+) -> None:
+    """端到端验证静态图流水线按表情夸张度偏好（low=平静 vs high=颜艺）精排与情绪过滤。"""
+    video_path = _create_hd_test_video(tmp_path / "expr_e2e.mp4")
+
+    class _ExpressionSplitAnalyzer:
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            # 亮场景模拟空银子式平静三无脸，暗色场景模拟震惊大喊颜艺脸，正脸分完全一致
+            if float(rgb.mean()) > 190.0:
+                tags = (("1girl", 0.95), ("expressionless", 0.92), ("closed_mouth", 0.85))
+            else:
+                tags = (
+                    ("1girl", 0.95),
+                    ("shocked", 0.92),
+                    ("screaming", 0.88),
+                    ("wide-eyed", 0.85),
+                )
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.HUMAN,
+                matched_categories=(SubjectCategory.HUMAN,),
+                has_front_face=True,
+                front_face_score=0.90,
+                detections=(
+                    SubjectDetection(
+                        kind="face",
+                        confidence=0.90,
+                        bbox=BoundingBox(220.0, 80.0, 410.0, 270.0),
+                    ),
+                ),
+                top_tags=tags,
+                tag_scores=tags,
+            )
+
+    # 1. LOW 档（平静偏好）+ max_exports=1 -> 必选平静三无帧
+    cfg_low = AppConfig(
+        selection=SelectionProfile.from_expression_preset(
+            ExpressionPreset.LOW,
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subject_categories=(SubjectCategory.HUMAN,),
+        )
+    )
+    rep_low = run_mvp_pipeline(
+        video_path,
+        config=cfg_low,
+        output_dir=tmp_path / "expr_low",
+        subject_analyzer=_ExpressionSplitAnalyzer(),
+        max_exports=1,
+    )
+    assert rep_low.exported_count == 1
+    expr_low = rep_low.items[0].expression
+    assert expr_low is not None
+    assert expr_low["primary_emotion"] == "calm"
+    assert expr_low["intensity"] < 0.25
+    assert expr_low["match_score"] > 0.90
+
+    with Image.open(rep_low.items[0].file_path) as loaded:
+        assert loaded.info.get("primary_emotion") == "calm"
+        assert "expression_match" in loaded.info
+
+    # 2. HIGH 档（夸张颜艺偏好）+ max_exports=1 -> 必选震惊颜艺帧
+    cfg_high = AppConfig(
+        selection=SelectionProfile.from_expression_preset(
+            ExpressionPreset.HIGH,
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subject_categories=(SubjectCategory.HUMAN,),
+        )
+    )
+    rep_high = run_mvp_pipeline(
+        video_path,
+        config=cfg_high,
+        output_dir=tmp_path / "expr_high",
+        subject_analyzer=_ExpressionSplitAnalyzer(),
+        max_exports=1,
+    )
+    assert rep_high.exported_count == 1
+    expr_high = rep_high.items[0].expression
+    assert expr_high is not None
+    assert expr_high["primary_emotion"] == "surprised"
+    assert expr_high["intensity"] > 0.80
+    assert expr_high["match_score"] > 0.90
+
+    # 3. 情绪过滤：仅保留 calm 帧
+    rep_calm_only = run_mvp_pipeline(
+        video_path,
+        config=cfg_high,
+        output_dir=tmp_path / "expr_calm_only",
+        subject_analyzer=_ExpressionSplitAnalyzer(),
+        emotions=(EmotionCategory.CALM,),
+    )
+    assert rep_calm_only.exported_count >= 1
+    assert all(
+        item.expression is not None and item.expression["primary_emotion"] == "calm"
+        for item in rep_calm_only.items
+    )

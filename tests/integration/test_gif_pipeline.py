@@ -15,6 +15,7 @@ from anime_meme.cli import main as cli_main
 from anime_meme.core.config import (
     AnimatedFormat,
     AppConfig,
+    ExpressionPreset,
     GifCropMode,
     MediaExportProfile,
     SelectionProfile,
@@ -241,3 +242,81 @@ def test_gif_pipeline_never_mixes_two_reverse_shots_into_one_gif(tmp_path: Path)
     assert first.end_sec <= 2.15
     assert second.start_sec >= 1.90
     assert first.start_sec < second.start_sec
+
+
+def test_gif_pipeline_ranks_clips_by_expression_preference_low_vs_high(
+    tmp_path: Path,
+) -> None:
+    """端到端验证动图流水线在 max_exports=1 下按表情夸张度偏好（low vs high）精准挑选片段。"""
+    video_path = _create_two_reverse_shots_video(tmp_path / "gif_expr_rank.mp4")
+
+    class _ShotExpressionAnalyzer:
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            # 镜头 A 左上角为浅色墙（蓝通道高），模拟平静三无角色；
+            # 镜头 B 左上角为深绿黑板（红绿蓝均值低），模拟夸张震惊颜艺角色
+            top_left_mean = float(rgb[25:100, 20:100].mean())
+            if top_left_mean > 150.0:
+                tags = (("1girl", 0.95), ("expressionless", 0.92), ("closed_mouth", 0.85))
+                box = BoundingBox(35.0, 30.0, 110.0, 105.0)
+            else:
+                tags = (
+                    ("1girl", 0.95),
+                    ("shocked", 0.92),
+                    ("screaming", 0.88),
+                    ("wide-eyed", 0.85),
+                )
+                box = BoundingBox(210.0, 25.0, 290.0, 105.0)
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.HUMAN,
+                matched_categories=(SubjectCategory.HUMAN,),
+                has_front_face=True,
+                front_face_score=0.90,
+                detections=(SubjectDetection(kind="face", confidence=0.90, bbox=box),),
+                top_tags=tags,
+                tag_scores=tags,
+            )
+
+    exp_profile = MediaExportProfile(
+        animated_format=AnimatedFormat.GIF,
+        gif_fps=10,
+        gif_max_duration_sec=4.0,
+        gif_max_size_mb=None,
+    )
+
+    cfg_low = AppConfig(
+        selection=SelectionProfile.from_expression_preset(
+            ExpressionPreset.LOW,
+            subject_categories=(SubjectCategory.HUMAN, SubjectCategory.ANIMAL),
+        ),
+        export=exp_profile,
+    )
+    rep_low = run_gif_pipeline(
+        video_path,
+        config=cfg_low,
+        output_dir=tmp_path / "gif_low",
+        subject_analyzer=_ShotExpressionAnalyzer(),
+        max_exports=1,
+    )
+    assert rep_low.exported_count == 1
+    assert rep_low.items[0].end_sec <= 2.15
+    assert rep_low.items[0].expression is not None
+    assert rep_low.items[0].expression["primary_emotion"] == "calm"
+
+    cfg_high = AppConfig(
+        selection=SelectionProfile.from_expression_preset(
+            ExpressionPreset.HIGH,
+            subject_categories=(SubjectCategory.HUMAN, SubjectCategory.ANIMAL),
+        ),
+        export=exp_profile,
+    )
+    rep_high = run_gif_pipeline(
+        video_path,
+        config=cfg_high,
+        output_dir=tmp_path / "gif_high",
+        subject_analyzer=_ShotExpressionAnalyzer(),
+        max_exports=1,
+    )
+    assert rep_high.exported_count == 1
+    assert rep_high.items[0].start_sec >= 1.90
+    assert rep_high.items[0].expression is not None
+    assert rep_high.items[0].expression["primary_emotion"] == "surprised"
