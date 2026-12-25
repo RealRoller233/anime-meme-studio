@@ -15,10 +15,13 @@ from anime_meme.core.subtitle.loader import (
     discover_external_subtitle,
     extract_embedded_subtitle,
     is_non_dialogue_cue,
+    list_embedded_subtitles,
     load_external_subtitle,
     load_subtitle_for_video,
+    select_best_embedded_subtitle,
 )
 from anime_meme.core.subtitle.models import (
+    EmbeddedSubtitleStreamInfo,
     SubtitleCue,
     SubtitleEvaluation,
     SubtitlePresenceMetrics,
@@ -34,6 +37,7 @@ from anime_meme.core.subtitle.renderer import (
 
 __all__ = [
     "CALM_DISMISSAL_KEYWORDS",
+    "EmbeddedSubtitleStreamInfo",
     "MEME_KEYWORDS",
     "HardSubtitleOcrProtocol",
     "RapidOcrHardSubtitleDetector",
@@ -52,8 +56,10 @@ __all__ = [
     "evaluate_subtitle_semantics",
     "extract_embedded_subtitle",
     "is_non_dialogue_cue",
+    "list_embedded_subtitles",
     "load_external_subtitle",
     "load_subtitle_for_video",
     "render_subtitle_on_frame",
     "resolve_subtitle_font_path",
+    "select_best_embedded_subtitle",
 ]

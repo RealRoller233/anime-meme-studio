@@ -35,7 +35,12 @@ from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_gif_pipeline, run_mvp_pipeline
 from anime_meme.core.scoring import parse_emotion_categories
 from anime_meme.core.subject import OnnxSubjectAnalyzer
-from anime_meme.core.subtitle import RapidOcrHardSubtitleDetector
+from anime_meme.core.subtitle import (
+    RapidOcrHardSubtitleDetector,
+    discover_external_subtitle,
+    list_embedded_subtitles,
+    select_best_embedded_subtitle,
+)
 from anime_meme.core.vision.models import SamplingConfig
 
 
@@ -235,6 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--subtitle",
         default=None,
         help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
+    )
+    extract_parser.add_argument(
+        "--subtitle-track",
+        type=int,
+        default=None,
+        help="显式选用视频容器内嵌第 N 条软字幕轨（0-based，可先用 anime-meme subtitles 查看轨号）",
     )
     extract_parser.add_argument(
         "--subtitle-mode",
@@ -480,6 +491,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
     )
     gif_parser.add_argument(
+        "--subtitle-track",
+        type=int,
+        default=None,
+        help="显式选用视频容器内嵌第 N 条软字幕轨（0-based，可先用 anime-meme subtitles 查看轨号）",
+    )
+    gif_parser.add_argument(
         "--subtitle-mode",
         choices=[item.value for item in SubtitleMode],
         default=None,
@@ -542,6 +559,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-level",
         default=None,
         help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
+    )
+
+    # 子命令 5：subtitles（像播放器一样列出 MKV/MP4 内嵌字幕轨与同目录外挂字幕）
+    sub_parser = subparsers.add_parser(
+        "subtitles",
+        help="查看视频内嵌的多条字幕轨（编号/语言/标题/格式）及同目录外挂字幕，便于配合 --subtitle-track 选轨",
+    )
+    sub_parser.add_argument(
+        "video",
+        help="输入本地视频文件路径（如 .mkv / .mp4）",
+    )
+    sub_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出全部轨道信息",
     )
 
     return parser
@@ -741,6 +773,7 @@ def _handle_extract(args: argparse.Namespace) -> int:
         crop_config=crop_config,
         emotions=parsed_emotions,
         subtitle_path=args.subtitle,
+        subtitle_stream_index=args.subtitle_track,
         detect_hard_subtitle=bool(args.detect_hard_subtitle),
         ocr_detector=ocr_detector,
         burn_subtitle=bool(args.burn_subtitle),
@@ -766,6 +799,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
         + "）"
     )
     print(f"  - 导出数量 : {report.exported_count} 张")
+    if report.subtitle_summary is not None:
+        print(f"  - 字幕来源 : {report.subtitle_summary}")
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
@@ -869,6 +904,7 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         subject_analyzer=subject_analyzer,
         emotions=parsed_emotions,
         subtitle_path=args.subtitle,
+        subtitle_stream_index=args.subtitle_track,
         detect_hard_subtitle=bool(args.detect_hard_subtitle),
         ocr_detector=ocr_detector,
         burn_subtitle=bool(args.burn_subtitle),
@@ -898,9 +934,65 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         )
     )
     print(f"  - 导出动图 : {report.exported_count} 个（格式: {config.export.animated_format.value}）")
+    if report.subtitle_summary is not None:
+        print(f"  - 字幕来源 : {report.subtitle_summary}")
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
+    return 0
+
+
+def _handle_subtitles(args: argparse.Namespace) -> int:
+    """执行 subtitles 子命令，列出 MKV/MP4 内嵌全部字幕轨与同目录外挂字幕。"""
+    streams = list_embedded_subtitles(args.video)
+    recommended = select_best_embedded_subtitle(streams)
+    sidecar = discover_external_subtitle(args.video)
+
+    if args.json:
+        payload = {
+            "video": str(args.video),
+            "sidecar_external": str(sidecar) if sidecar else None,
+            "recommended_track_index": (
+                recommended.stream_index if recommended is not None else None
+            ),
+            "embedded_tracks": [item.to_dict() for item in streams],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"视频字幕轨道检查: {args.video}")
+    if sidecar is not None:
+        print(f"  - 同目录外挂字幕 : {sidecar.name}")
+    if not streams:
+        print("  - 容器内嵌字幕轨 : 未检测到内嵌字幕轨")
+        return 0
+
+    print(f"  - 容器内嵌字幕轨（共 {len(streams)} 条）:")
+    for item in streams:
+        kind_tag = "文本软字幕-支持筛选与烧录" if item.is_text else "位图字幕-不支持纯文本解析"
+        rec_tag = (
+            " [推荐]"
+            if recommended is not None and item.stream_index == recommended.stream_index
+            else ""
+        )
+        def_tag = " [默认轨]" if item.is_default else ""
+        lang_str = item.language or "-"
+        title_str = item.title or "-"
+        print(
+            f"    #{item.stream_index} | codec={item.codec:<18} | lang={lang_str:<5} | "
+            f"title={title_str} | {kind_tag}{def_tag}{rec_tag}"
+        )
+
+    if recommended is not None:
+        print(
+            f"\n选轨示例：在 extract 或 extract-gif 中加上 "
+            f"`--subtitle-track {recommended.stream_index} --burn-subtitle`"
+        )
+    else:
+        print(
+            "\n提示：该视频内嵌字幕均为蓝光位图字幕（如 PGS/VobSub），"
+            "可改用外挂 `--subtitle xxx.ass` 或开启 `--detect-hard-subtitle` / `--use-ocr`。"
+        )
     return 0
 
 
@@ -918,6 +1010,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_extract(args)
         if args.command == "extract-gif":
             return _handle_extract_gif(args)
+        if args.command == "subtitles":
+            return _handle_subtitles(args)
         parser.error(f"未知子命令: {args.command}")
         return 2
     except AnimeMemeError as exc:

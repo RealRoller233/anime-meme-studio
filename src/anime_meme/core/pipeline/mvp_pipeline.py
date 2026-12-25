@@ -79,6 +79,18 @@ def _sanitize_stem(stem: str) -> str:
     return cleaned[:48] if cleaned else "video"
 
 
+def _format_subtitle_summary(track: SubtitleTrack | None) -> str | None:
+    """格式化已加载软字幕轨道的可读摘要，便于终端展示与排查。"""
+    if track is None:
+        return None
+    if track.source.value == "embedded":
+        idx_str = f"#{track.stream_index}" if track.stream_index is not None else "自动"
+        meta = " / ".join(part for part in (track.title, track.language) if part) or "未知语言"
+        return f"内嵌软字幕轨 {idx_str} [{meta}]（有效对白 {len(track.cues)} 条）"
+    name = track.source_path.name if track.source_path is not None else "外挂字幕"
+    return f"外挂软字幕 {name}（有效对白 {len(track.cues)} 条）"
+
+
 def run_mvp_pipeline(
     video_path: str | Path,
     *,
@@ -89,6 +101,7 @@ def run_mvp_pipeline(
     crop_config: StaticCropConfig | None = None,
     emotions: Sequence[EmotionCategory] | None = None,
     subtitle_path: str | Path | None = None,
+    subtitle_stream_index: int | None = None,
     subtitle_track: SubtitleTrack | None = None,
     auto_load_subtitle: bool = True,
     detect_hard_subtitle: bool = False,
@@ -158,10 +171,13 @@ def run_mvp_pipeline(
         end_sec=effective_config.selection.end_sec,
     )
     resolved_sub_track: SubtitleTrack | None = subtitle_track
-    if resolved_sub_track is None and (auto_load_subtitle or subtitle_path is not None):
+    if resolved_sub_track is None and (
+        auto_load_subtitle or subtitle_path is not None or subtitle_stream_index is not None
+    ):
         resolved_sub_track = load_subtitle_for_video(
             metadata.path,
             external_subtitle_path=subtitle_path,
+            embedded_stream_index=subtitle_stream_index,
             auto_discover_external=auto_load_subtitle,
             allow_embedded=auto_load_subtitle,
         )
@@ -537,6 +553,7 @@ def run_mvp_pipeline(
         items=tuple(exported_items),
         subject_filtered_count=subject_filtered_count,
         subtitle_filtered_count=subtitle_filtered_count,
+        subtitle_summary=_format_subtitle_summary(resolved_sub_track),
     )
 
     if manifest_path is not None:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
+import subprocess
 
 import cv2
 import numpy as np
 import pytest
 
+from anime_meme.cli import main as cli_main
 from anime_meme.core.config import SelectionProfile, SubtitleMode
 from anime_meme.core.exceptions import SubtitleError
 from anime_meme.core.scoring import EmotionCategory, ExpressionScore
@@ -22,10 +25,13 @@ from anime_meme.core.subtitle import (
     discover_external_subtitle,
     evaluate_subtitle_for_frame,
     evaluate_subtitle_semantics,
+    extract_embedded_subtitle,
     is_non_dialogue_cue,
+    list_embedded_subtitles,
     load_external_subtitle,
     render_subtitle_on_frame,
     resolve_subtitle_font_path,
+    select_best_embedded_subtitle,
 )
 
 
@@ -281,3 +287,102 @@ def test_render_subtitle_on_frame_draws_bottom_text_without_mutating_source(
             "测试",
             config=SubtitleRenderConfig(font_path=tmp_path / "no_such_font.ttf"),
         )
+
+
+def test_multitrack_embedded_mkv_listing_auto_selection_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """用 FFmpeg 合成 3 条内嵌字幕轨 MKV，验证列表探测、避让注释轨优先简中与手动选轨。"""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("系统未安装 ffmpeg")
+
+    sub_signs = tmp_path / "signs.srt"
+    sub_cht = tmp_path / "cht.srt"
+    sub_chs = tmp_path / "chs.srt"
+    sub_signs.write_text("1\n00:00:00,200 --> 00:00:01,500\n招牌提示\n", encoding="utf-8")
+    sub_cht.write_text("1\n00:00:00,200 --> 00:00:01,500\n什麼？！不可能！\n", encoding="utf-8")
+    sub_chs.write_text("1\n00:00:00,200 --> 00:00:01,500\n什么？！不可能！\n", encoding="utf-8")
+
+    mkv_path = tmp_path / "multi_sub.mkv"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:d=2",
+            "-i",
+            str(sub_signs),
+            "-i",
+            str(sub_cht),
+            "-i",
+            str(sub_chs),
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "ass",
+            "-metadata:s:s:0",
+            "language=chi",
+            "-metadata:s:s:0",
+            "title=Signs & Songs 注释",
+            "-metadata:s:s:1",
+            "language=chi",
+            "-metadata:s:s:1",
+            "title=繁体中文",
+            "-metadata:s:s:2",
+            "language=chi",
+            "-metadata:s:s:2",
+            "title=简体中文",
+            str(mkv_path),
+        ],
+        check=True,
+    )
+
+    streams = list_embedded_subtitles(mkv_path)
+    assert len(streams) == 3
+    assert all(item.is_text for item in streams)
+    assert streams[0].title == "Signs & Songs 注释"
+    assert streams[2].title == "简体中文"
+
+    # 自动优选必须避开轨 #0（注释轨），选中轨 #2（简体中文）
+    best = select_best_embedded_subtitle(streams)
+    assert best is not None
+    assert best.stream_index == 2
+
+    auto_track = extract_embedded_subtitle(mkv_path)
+    assert auto_track is not None
+    assert auto_track.source is SubtitleSource.EMBEDDED
+    assert auto_track.stream_index == 2
+    assert auto_track.title == "简体中文"
+    assert auto_track.cues[0].text == "什么？！不可能！"
+
+    # 手动指定 --subtitle-track 1 切换到繁体中文轨
+    cht_track = extract_embedded_subtitle(mkv_path, stream_index=1)
+    assert cht_track is not None
+    assert cht_track.stream_index == 1
+    assert cht_track.title == "繁体中文"
+    assert cht_track.cues[0].text == "什麼？！不可能！"
+
+    # 越界轨号给出明确 SubtitleError
+    with pytest.raises(SubtitleError):
+        extract_embedded_subtitle(mkv_path, stream_index=9)
+
+    # CLI `anime-meme subtitles` 子命令正确列出 3 条轨并标记推荐轨
+    code = cli_main(["subtitles", str(mkv_path)])
+    assert code == 0
+    stdout = capsys.readouterr().out
+    assert "#0" in stdout and "#1" in stdout and "#2" in stdout
+    assert "简体中文" in stdout
+    assert "[推荐]" in stdout

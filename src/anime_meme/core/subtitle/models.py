@@ -47,6 +47,29 @@ class SubtitleCue:
 
 
 @dataclass(frozen=True)
+class EmbeddedSubtitleStreamInfo:
+    """视频容器（MKV/MP4）内嵌单条字幕轨道的元信息。"""
+
+    stream_index: int
+    codec: str
+    is_text: bool
+    language: str | None = None
+    title: str | None = None
+    is_default: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为 JSON 友好字典。"""
+        return {
+            "stream_index": self.stream_index,
+            "codec": self.codec,
+            "is_text": self.is_text,
+            "language": self.language,
+            "title": self.title,
+            "is_default": self.is_default,
+        }
+
+
+@dataclass(frozen=True)
 class SubtitleTrack:
     """已加载并按时间顺序排列的整集软字幕轨道。"""
 
@@ -54,6 +77,8 @@ class SubtitleTrack:
     cues: tuple[SubtitleCue, ...]
     source_path: Path | None = None
     language: str | None = None
+    title: str | None = None
+    stream_index: int | None = None
     ignored_count: int = 0
 
     def query_at(

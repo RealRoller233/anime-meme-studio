@@ -130,6 +130,7 @@ class MvpPipelineReport:
     items: tuple[ExportedCandidate, ...]
     subject_filtered_count: int = 0
     subtitle_filtered_count: int = 0
+    subtitle_summary: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转换为完整可序列化的字典结构。"""
@@ -151,6 +152,7 @@ class MvpPipelineReport:
                 "subtitle_filtered_count": self.subtitle_filtered_count,
                 "exported_count": self.exported_count,
             },
+            "subtitle_source": self.subtitle_summary,
             "items": [item.to_dict() for item in self.items],
         }
 
