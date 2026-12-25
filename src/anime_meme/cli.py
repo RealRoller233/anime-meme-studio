@@ -42,6 +42,8 @@ from anime_meme.core.subtitle import (
     select_best_embedded_subtitle,
 )
 from anime_meme.core.vision.models import SamplingConfig
+from anime_meme.services import reprocess_gif_asset, reprocess_image_asset
+from anime_meme.storage import AssetKind, AssetQuery, LibraryStore
 
 
 def _parse_subjects_arg(raw: str) -> tuple[SubjectCategory, ...]:
@@ -345,6 +347,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="不在输出目录生成 manifest.json 清单文件",
     )
     extract_parser.add_argument(
+        "--db",
+        default=None,
+        help="可选本地 SQLite 素材库路径（如 library.db）；指定后提取完成自动入库",
+    )
+    extract_parser.add_argument(
         "--log-level",
         default=None,
         help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
@@ -556,6 +563,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="不在输出目录生成 gif_manifest.json 清单文件",
     )
     gif_parser.add_argument(
+        "--db",
+        default=None,
+        help="可选本地 SQLite 素材库路径（如 library.db）；指定后提取完成自动入库",
+    )
+    gif_parser.add_argument(
         "--log-level",
         default=None,
         help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
@@ -575,6 +587,98 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="以 JSON 格式输出全部轨道信息",
     )
+
+    # 子命令 6：library（本地 SQLite 素材库管理、多维检索与秒级重裁/重编码）
+    lib_parser = subparsers.add_parser(
+        "library",
+        help="管理本地 SQLite 素材库：导入清单、多维检索、角色改名合并、批量导出与秒级重裁/重编码",
+    )
+    lib_sub = lib_parser.add_subparsers(dest="library_command", required=True)
+
+    lib_import = lib_sub.add_parser("import", help="将 manifest.json 或 gif_manifest.json 导入 SQLite 库")
+    lib_import.add_argument("manifest", help="manifest.json 或 gif_manifest.json 路径")
+    lib_import.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_stats = lib_sub.add_parser("stats", help="查看素材库汇总统计")
+    lib_stats.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_stats.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    lib_search = lib_sub.add_parser("search", help="按视频/主体/情绪/表情强度/字幕/角色名多维检索素材")
+    lib_search.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_search.add_argument("--kind", choices=[k.value for k in AssetKind], default=None, help="素材类型（image / gif）")
+    lib_search.add_argument("--video", default=None, help="按源视频文件名关键词过滤")
+    lib_search.add_argument("--subject", default=None, help="按主体类别过滤（human / animal / scenery）")
+    lib_search.add_argument("--emotion", default=None, help="按主情绪过滤（calm / happy / surprised 等）")
+    lib_search.add_argument("--min-intensity", type=float, default=None, help="最低表情夸张强度（0.0 ~ 1.0）")
+    lib_search.add_argument("--max-intensity", type=float, default=None, help="最高表情夸张强度（0.0 ~ 1.0）")
+    lib_search.add_argument("--subtitle-contains", default=None, help="按字幕台词关键词模糊搜索")
+    lib_search.add_argument("--character", default=None, help="按角色名称或角色 ID 过滤")
+    lib_search.add_argument("--include-deleted", action="store_true", help="包含已软删除的素材")
+    lib_search.add_argument("--limit", type=int, default=50, help="最多返回条数（默认 50）")
+    lib_search.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    lib_recrop = lib_sub.add_parser("recrop", help="秒级重新裁剪并重编码库内单张静态图（不重跑视频分析）")
+    lib_recrop.add_argument("asset_id", type=int, help="素材 ID（可从 library search 查看）")
+    lib_recrop.add_argument("-o", "--output", required=True, help="新输出图片文件路径（如 ./recropped.png）")
+    lib_recrop.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_recrop.add_argument("--aspect-ratio", default=None, help="目标高宽比（如 1:1、4:3、16:9）")
+    lib_recrop.add_argument("--crop-padding", type=float, default=0.35, help="主体四周留白比例（默认 0.35）")
+    lib_recrop.add_argument(
+        "--crop-strategy",
+        choices=[item.value for item in CropTargetStrategy],
+        default=CropTargetStrategy.PRIMARY.value,
+        help="多人裁剪策略（primary / union / index）",
+    )
+    lib_recrop.add_argument("--crop-target-index", type=int, default=1, help="index 模式下选择第 N 人（1-based）")
+    lib_recrop.add_argument("--format", dest="image_format", choices=[item.value for item in ImageFormat], default=None, help="输出格式覆盖（png / jpeg / webp / avif）")
+    lib_recrop.add_argument("--burn-subtitle", action="store_true", help="将字幕烧录到新裁图底部")
+    lib_recrop.add_argument("--subtitle-text", default=None, help="自定义覆盖烧录台词文本")
+    lib_recrop.add_argument("--subtitle-font", default=None, help="自定义字幕字体路径")
+    lib_recrop.add_argument("--update-record", action="store_true", help="同时用新输出文件更新数据库原记录")
+
+    lib_regif = lib_sub.add_parser("reencode-gif", help="秒级重新裁剪并重编库内单条动图（改帧率/体积/比例/补烧字幕）")
+    lib_regif.add_argument("asset_id", type=int, help="动图素材 ID")
+    lib_regif.add_argument("-o", "--output", required=True, help="新输出动图路径（如 ./reencoded.gif）")
+    lib_regif.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_regif.add_argument("--fps", type=int, default=None, help="新输出帧率")
+    lib_regif.add_argument("--max-width", type=int, default=None, help="新画布最大宽度")
+    lib_regif.add_argument("--max-height", type=int, default=None, help="新画布最大高度")
+    lib_regif.add_argument("--max-size-mb", type=float, default=None, help="可选体积上限（MB）")
+    lib_regif.add_argument("--format", dest="animated_format", choices=[item.value for item in AnimatedFormat], default=None, help="新动图格式（gif / webp / apng）")
+    lib_regif.add_argument("--crop-mode", choices=[item.value for item in GifCropMode], default=None, help="GIF 裁剪画布模式")
+    lib_regif.add_argument("--aspect-ratio", default=None, help="严格比例模式下的目标高宽比")
+    lib_regif.add_argument("--crop-padding", type=float, default=None, help="留白比例")
+    lib_regif.add_argument("--burn-subtitle", action="store_true", help="为动图补烧字幕")
+    lib_regif.add_argument("--subtitle-text", default=None, help="自定义静态配字文本")
+    lib_regif.add_argument("--subtitle-track", type=int, default=None, help="烧录内嵌字幕时指定的轨号")
+    lib_regif.add_argument("--subtitle-font", default=None, help="自定义字体路径")
+    lib_regif.add_argument("--update-record", action="store_true", help="同时用新输出更新数据库原记录")
+
+    lib_del = lib_sub.add_parser("delete", help="批量软删除指定素材 ID（不删磁盘原图，可随时恢复）")
+    lib_del.add_argument("asset_ids", nargs="+", type=int, help="一个或多个素材 ID")
+    lib_del.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_restore = lib_sub.add_parser("restore", help="批量恢复已软删除的素材 ID")
+    lib_restore.add_argument("asset_ids", nargs="+", type=int, help="一个或多个素材 ID")
+    lib_restore.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_export = lib_sub.add_parser("export", help="将指定素材 ID 批量复制导出到精选目录")
+    lib_export.add_argument("asset_ids", nargs="+", type=int, help="一个或多个素材 ID")
+    lib_export.add_argument("-o", "--output-dir", required=True, help="精选导出目标目录")
+    lib_export.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_chars = lib_sub.add_parser("characters", help="列出库内全部角色及其素材数量")
+    lib_chars.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_rename = lib_sub.add_parser("rename-character", help="为聚类角色重命名（如将 char_001 改为“东云名乃”）")
+    lib_rename.add_argument("character_id", help="原角色 ID")
+    lib_rename.add_argument("new_name", help="新角色名称")
+    lib_rename.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+
+    lib_merge = lib_sub.add_parser("merge-characters", help="将两个聚类角色合并为一个角色")
+    lib_merge.add_argument("source_character_id", help="待合并的源角色 ID（合并后移除）")
+    lib_merge.add_argument("target_character_id", help="保留的目标角色 ID")
+    lib_merge.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
 
     return parser
 
@@ -804,6 +908,10 @@ def _handle_extract(args: argparse.Namespace) -> int:
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
+    if args.db:
+        with LibraryStore(args.db) as store:
+            imported = store.import_mvp_report(report)
+        print(f"  - 素材入库 : 已写入 {imported} 条记录 -> {args.db}")
     return 0
 
 
@@ -939,6 +1047,10 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
+    if args.db:
+        with LibraryStore(args.db) as store:
+            imported = store.import_gif_report(report)
+        print(f"  - 素材入库 : 已写入 {imported} 条记录 -> {args.db}")
     return 0
 
 
@@ -996,6 +1108,163 @@ def _handle_subtitles(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_library(args: argparse.Namespace) -> int:
+    """执行 library 本地 SQLite 素材库管理子命令组。"""
+    cmd = args.library_command
+    with LibraryStore(args.db) as store:
+        if cmd == "import":
+            count = store.import_manifest_file(args.manifest)
+            print(f"已从 {args.manifest} 导入 {count} 条素材记录 -> {store.db_path}")
+            return 0
+
+        if cmd == "stats":
+            stats = store.get_stats()
+            if args.json:
+                print(json.dumps(stats.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(f"素材库统计 ({stats.db_path}):")
+                print(f"  - 来源视频数 : {stats.video_count}")
+                print(f"  - 有效静态图 : {stats.active_image_count}")
+                print(f"  - 有效动图   : {stats.active_gif_count}")
+                print(f"  - 已软删除   : {stats.deleted_count}")
+                print(f"  - 角色数量   : {stats.character_count}")
+            return 0
+
+        if cmd == "search":
+            query = AssetQuery(
+                kind=AssetKind(args.kind) if args.kind else None,
+                video_name_contains=args.video,
+                subject=args.subject,
+                emotion=args.emotion,
+                min_expression_intensity=args.min_intensity,
+                max_expression_intensity=args.max_intensity,
+                subtitle_contains=args.subtitle_contains,
+                character_query=args.character,
+                include_deleted=bool(args.include_deleted),
+                limit=args.limit,
+            )
+            items = store.query_assets(query)
+            if args.json:
+                print(
+                    json.dumps(
+                        [item.to_dict() for item in items],
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"共检索到 {len(items)} 条素材（库: {store.db_path}）：")
+                for item in items:
+                    emo = item.primary_emotion or "-"
+                    char_label = item.character_name or item.character_id or "-"
+                    sub_preview = (
+                        f" | 字幕={item.subtitle_text[:24]}"
+                        if item.subtitle_text
+                        else ""
+                    )
+                    del_tag = " [已删除]" if item.is_deleted else ""
+                    print(
+                        f"  #{item.asset_id:<4} [{item.kind.value:<5}] {item.width}x{item.height} "
+                        f"| 主体={item.primary_subject or '-':<7} | 情绪={emo:<9} "
+                        f"| 角色={char_label}{sub_preview}{del_tag} -> {item.file_name}"
+                    )
+            return 0
+
+        if cmd == "recrop":
+            saved = reprocess_image_asset(
+                store,
+                args.asset_id,
+                args.output,
+                aspect_ratio=args.aspect_ratio,
+                crop_padding=args.crop_padding,
+                target_strategy=CropTargetStrategy(args.crop_strategy),
+                target_index=args.crop_target_index,
+                image_format=(
+                    ImageFormat(args.image_format) if args.image_format else None
+                ),
+                burn_subtitle=bool(args.burn_subtitle),
+                subtitle_text=args.subtitle_text,
+                subtitle_font_path=args.subtitle_font,
+                update_record=bool(args.update_record),
+            )
+            print(
+                f"秒级重裁完成: asset #{args.asset_id} -> {saved.path} "
+                f"({saved.width}x{saved.height}, {saved.format.value})"
+            )
+            return 0
+
+        if cmd == "reencode-gif":
+            exported = reprocess_gif_asset(
+                store,
+                args.asset_id,
+                args.output,
+                fps=args.fps,
+                max_width=args.max_width,
+                max_height=args.max_height,
+                max_size_mb=args.max_size_mb,
+                animated_format=(
+                    AnimatedFormat(args.animated_format)
+                    if args.animated_format
+                    else None
+                ),
+                crop_mode=GifCropMode(args.crop_mode) if args.crop_mode else None,
+                aspect_ratio=args.aspect_ratio,
+                crop_padding=args.crop_padding,
+                burn_subtitle=bool(args.burn_subtitle),
+                subtitle_text=args.subtitle_text,
+                subtitle_stream_index=args.subtitle_track,
+                subtitle_font_path=args.subtitle_font,
+                update_record=bool(args.update_record),
+            )
+            print(
+                f"秒级重编动图完成: asset #{args.asset_id} -> {exported.path} "
+                f"({exported.width}x{exported.height} @ {exported.fps:.1f}fps, "
+                f"{exported.file_size_bytes / 1024:.1f} KB)"
+            )
+            return 0
+
+        if cmd == "delete":
+            changed = store.soft_delete_assets(args.asset_ids)
+            print(f"已软删除 {changed} 条素材记录（原磁盘文件保留，可随时 restore 恢复）。")
+            return 0
+
+        if cmd == "restore":
+            changed = store.restore_assets(args.asset_ids)
+            print(f"已恢复 {changed} 条素材记录。")
+            return 0
+
+        if cmd == "export":
+            paths = store.export_assets(args.asset_ids, args.output_dir)
+            print(f"已复制导出 {len(paths)} 个精选素材 -> {args.output_dir}")
+            return 0
+
+        if cmd == "characters":
+            chars = store.list_characters()
+            if not chars:
+                print("素材库中暂无已归类的角色记录。")
+                return 0
+            print(f"素材库角色列表（共 {len(chars)} 位）：")
+            for ch in chars:
+                print(f"  - {ch.character_id:<12} | 名称: {ch.display_name} | 有效素材: {ch.asset_count}")
+            return 0
+
+        if cmd == "rename-character":
+            rec = store.rename_character(args.character_id, args.new_name)
+            print(f"角色已重命名: {rec.character_id} -> {rec.display_name}（关联素材 {rec.asset_count} 条）")
+            return 0
+
+        if cmd == "merge-characters":
+            migrated = store.merge_characters(
+                args.source_character_id, args.target_character_id
+            )
+            print(
+                f"已将角色 {args.source_character_id} 合并入 {args.target_character_id}（迁移素材 {migrated} 条）"
+            )
+            return 0
+
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口函数，返回进程退出码（0 表示成功，非 0 表示失败）。"""
     parser = build_parser()
@@ -1012,6 +1281,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_extract_gif(args)
         if args.command == "subtitles":
             return _handle_subtitles(args)
+        if args.command == "library":
+            return _handle_library(args)
         parser.error(f"未知子命令: {args.command}")
         return 2
     except AnimeMemeError as exc:
