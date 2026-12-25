@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from anime_meme import __version__
-from anime_meme.core.anime_ai import BUILTIN_MODELS, ModelManager
+from anime_meme.core.anime_ai import BUILTIN_MODELS, CcipOnnxExtractor, ModelManager
 from anime_meme.core.config import (
     EXPRESSION_PRESET_VALUES,
     AnalysisPreset,
@@ -42,7 +42,12 @@ from anime_meme.core.subtitle import (
     select_best_embedded_subtitle,
 )
 from anime_meme.core.vision.models import SamplingConfig
-from anime_meme.services import reprocess_gif_asset, reprocess_image_asset
+from anime_meme.services import (
+    cluster_library_characters,
+    match_library_character_by_reference,
+    reprocess_gif_asset,
+    reprocess_image_asset,
+)
 from anime_meme.storage import AssetKind, AssetQuery, LibraryStore
 
 
@@ -680,6 +685,61 @@ def build_parser() -> argparse.ArgumentParser:
     lib_merge.add_argument("target_character_id", help="保留的目标角色 ID")
     lib_merge.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
 
+    lib_cluster = lib_sub.add_parser(
+        "cluster-characters",
+        help="使用 CCIP ONNX 模型对库内人物素材做跨镜头无监督聚类（需先 models download --model ccip）",
+    )
+    lib_cluster.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_cluster.add_argument("--models-dir", default="models", help="本地 ONNX 模型目录（默认 models）")
+    lib_cluster.add_argument(
+        "--device",
+        choices=[item.value for item in DevicePreference],
+        default=DevicePreference.AUTO.value,
+        help="ONNX 推理设备偏好（auto / cpu / cuda / dml / coreml）",
+    )
+    lib_cluster.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="同角色判定最大距离阈值（默认按模型推荐 0.1785；越小越严格）",
+    )
+    lib_cluster.add_argument(
+        "--min-cluster-size",
+        type=int,
+        default=2,
+        help="独立角色簇最少包含素材数（默认 2，过滤孤立路人帧）",
+    )
+    lib_cluster.add_argument("--video", default=None, help="可选仅对某视频文件名的素材聚类")
+    lib_cluster.add_argument(
+        "--only-unassigned",
+        action="store_true",
+        help="仅对尚未归类角色的新素材做增量聚类，不覆盖已命名角色",
+    )
+    lib_cluster.add_argument("--json", action="store_true", help="以 JSON 格式输出聚类报告")
+
+    lib_match = lib_sub.add_parser(
+        "match-character",
+        help="给定 1 张角色参考图与角色名字，用 CCIP 一键在素材库里标定全部同角色素材",
+    )
+    lib_match.add_argument("reference_image", help="目标角色的单人参考图片路径")
+    lib_match.add_argument("character_name", help="赋予该角色的名称（如 东云名乃）")
+    lib_match.add_argument("--db", default="library.db", help="SQLite 数据库路径（默认 library.db）")
+    lib_match.add_argument("--models-dir", default="models", help="本地 ONNX 模型目录（默认 models）")
+    lib_match.add_argument(
+        "--device",
+        choices=[item.value for item in DevicePreference],
+        default=DevicePreference.AUTO.value,
+        help="ONNX 推理设备偏好（auto / cpu / cuda / dml / coreml）",
+    )
+    lib_match.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="参考图匹配最大距离阈值（默认按模型推荐 0.1785）",
+    )
+    lib_match.add_argument("--video", default=None, help="可选仅在某视频的素材内检索匹配")
+    lib_match.add_argument("--json", action="store_true", help="以 JSON 格式输出匹配结果")
+
     return parser
 
 
@@ -1260,6 +1320,66 @@ def _handle_library(args: argparse.Namespace) -> int:
             print(
                 f"已将角色 {args.source_character_id} 合并入 {args.target_character_id}（迁移素材 {migrated} 条）"
             )
+            return 0
+
+        if cmd == "cluster-characters":
+            manager = ModelManager(models_dir=args.models_dir)
+            extractor = CcipOnnxExtractor.from_model_manager(
+                manager,
+                device_preference=DevicePreference(args.device),
+            )
+            report = cluster_library_characters(
+                store,
+                extractor,
+                threshold=args.threshold,
+                min_cluster_size=args.min_cluster_size,
+                video_name_contains=args.video,
+                only_unassigned=bool(args.only_unassigned),
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"角色聚类完成（阈值={report.threshold:.4f}，评估人物 {report.evaluated_assets} 条，"
+                    f"跳过非人物 {report.skipped_non_human} 条，聚出 {len(report.clusters)} 位角色）："
+                )
+                for cl in report.clusters:
+                    samples = ", ".join(p.name for p in cl.sample_files)
+                    print(
+                        f"  - {cl.character_id} [{cl.display_name}] ({len(cl.asset_ids)} 条素材) | 代表样本: {samples}"
+                    )
+                if report.clusters:
+                    first_id = report.clusters[0].character_id
+                    print(
+                        f"\n下一步：查看代表图后可用 "
+                        f"`anime-meme library rename-character {first_id} \"角色名\" --db {store.db_path}` 改名，"
+                        f"再按 `--character \"角色名\"` 检索！"
+                    )
+            return 0
+
+        if cmd == "match-character":
+            manager = ModelManager(models_dir=args.models_dir)
+            extractor = CcipOnnxExtractor.from_model_manager(
+                manager,
+                device_preference=DevicePreference(args.device),
+            )
+            match_rep = match_library_character_by_reference(
+                store,
+                extractor,
+                args.reference_image,
+                args.character_name,
+                threshold=args.threshold,
+                video_name_contains=args.video,
+            )
+            if args.json:
+                print(json.dumps(match_rep.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"参考图定向认人完成：{match_rep.display_name} ({match_rep.character_id}) "
+                    f"共命中 {len(match_rep.matched_asset_ids)} / {match_rep.evaluated_assets} 条人物素材"
+                )
+                for sample in match_rep.sample_files:
+                    print(f"  - {sample}")
             return 0
 
     return 2
