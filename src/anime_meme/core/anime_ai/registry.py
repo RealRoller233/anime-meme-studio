@@ -80,6 +80,18 @@ BUILTIN_MODELS: dict[str, ModelSpec] = {
         approx_size_mb=350,
         description="识别人物 / 动物 / 风景主体类别及表情标签，支持多选主体过滤。",
     ),
+    "ccip": ModelSpec(
+        key="ccip",
+        display_name="动漫角色跨镜头特征聚类 (CCIP-CAFormer-24)",
+        license_name="OpenRAIL",
+        repo_id="deepghs/ccip_onnx",
+        files=(
+            "ccip-caformer-24-randaug-pruned/model_feat.onnx",
+            "ccip-caformer-24-randaug-pruned/model_metrics.onnx",
+        ),
+        approx_size_mb=85,
+        description="提取单人动漫角色 768 维视觉特征并计算角色相似度，支持无监督聚类与参考图按人名筛选。",
+    ),
 }
 
 
