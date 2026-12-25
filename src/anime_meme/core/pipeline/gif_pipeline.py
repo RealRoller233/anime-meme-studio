@@ -42,6 +42,13 @@ from anime_meme.core.subject import (
     SubjectAnalyzerProtocol,
     SubjectDetection,
 )
+from anime_meme.core.subtitle import (
+    HardSubtitleOcrProtocol,
+    SubtitleEvaluation,
+    SubtitleTrack,
+    evaluate_subtitle_for_clip,
+    load_subtitle_for_video,
+)
 from anime_meme.core.video.reader import iter_video_frames, probe_video
 from anime_meme.core.video.scene_detector import detect_scenes
 from anime_meme.core.vision.clip_selector import (
@@ -81,6 +88,7 @@ class ExportedGifCandidate:
     primary_subject: str | None = None
     matched_subjects: tuple[str, ...] = ()
     expression: dict[str, Any] | None = None
+    subtitle: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 gif_manifest.json 的字典。"""
@@ -107,6 +115,8 @@ class ExportedGifCandidate:
             }
         if self.expression is not None:
             data["expression"] = self.expression
+        if self.subtitle is not None:
+            data["subtitle"] = self.subtitle
         return data
 
 
@@ -125,6 +135,7 @@ class GifPipelineReport:
     subject_filtered_count: int
     exported_count: int
     items: tuple[ExportedGifCandidate, ...]
+    subtitle_filtered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """转换为完整可序列化的字典结构。"""
@@ -141,6 +152,7 @@ class GifPipelineReport:
             "stats": {
                 "candidate_clip_count": self.candidate_clip_count,
                 "subject_filtered_count": self.subject_filtered_count,
+                "subtitle_filtered_count": self.subtitle_filtered_count,
                 "exported_count": self.exported_count,
             },
             "items": [item.to_dict() for item in self.items],
@@ -165,15 +177,16 @@ def _sample_keyframe_indices(total_frames: int, max_samples: int = 5) -> list[in
 
 @dataclass(frozen=True)
 class _RankedGifSegment:
-    """开启 max_exports 且启用 AI 评分时的轻量待编码动图元数据（不持有图像帧数组）。"""
+    """开启 max_exports 且启用 AI/字幕评分时的轻量待编码动图元数据（不持有图像帧数组）。"""
 
     scene_index: int
     start_sec: float
     end_sec: float
     primary_subject: str | None
     matched_subjects: tuple[str, ...]
-    frame_detections: tuple[tuple[SubjectDetection, ...], ...]
-    expression_score: ExpressionScore
+    frame_detections: tuple[tuple[SubjectDetection, ...], ...] | None
+    expression_score: ExpressionScore | None
+    subtitle_eval: SubtitleEvaluation | None
     has_front_face: bool
     front_face_score: float
 
@@ -185,6 +198,11 @@ def run_gif_pipeline(
     output_dir: str | Path | None = None,
     subject_analyzer: SubjectAnalyzerProtocol | None = None,
     emotions: Sequence[EmotionCategory] | None = None,
+    subtitle_path: str | Path | None = None,
+    subtitle_track: SubtitleTrack | None = None,
+    auto_load_subtitle: bool = True,
+    detect_hard_subtitle: bool = False,
+    ocr_detector: HardSubtitleOcrProtocol | None = None,
     aspect_ratio: str | None = None,
     crop_padding: float | None = None,
     crop_mode: GifCropMode | None = None,
@@ -233,6 +251,18 @@ def run_gif_pipeline(
     sel = effective_config.selection
     exp = effective_config.export
 
+    resolved_sub_track: SubtitleTrack | None = subtitle_track
+    if resolved_sub_track is None and (auto_load_subtitle or subtitle_path is not None):
+        resolved_sub_track = load_subtitle_for_video(
+            metadata.path,
+            external_subtitle_path=subtitle_path,
+            auto_discover_external=auto_load_subtitle,
+            allow_embedded=auto_load_subtitle,
+        )
+    subtitle_active = bool(
+        resolved_sub_track is not None or detect_hard_subtitle or ocr_detector is not None
+    )
+
     # 1. 确定候选动作片段列表
     if single_clip:
         c_start = sel.start_sec if sel.start_sec is not None else 0.0
@@ -278,6 +308,7 @@ def run_gif_pipeline(
     # 2. 逐段处理（每段仅几十帧，处理完立即释放内存）
     exported_items: list[ExportedGifCandidate] = []
     subject_filtered_count = 0
+    subtitle_filtered_count = 0
     safe_stem = _sanitize_stem(metadata.path.stem)
     ext = _ANIMATED_EXT[exp.animated_format]
     min_sub_frames = max(3, int(round(min_duration_sec * float(exp.gif_fps) * 0.5)))
@@ -293,6 +324,7 @@ def run_gif_pipeline(
         clip_primary_subject: str | None,
         clip_matched_subjects: tuple[str, ...],
         clip_expression: ExpressionScore | None,
+        clip_subtitle: SubtitleEvaluation | None,
     ) -> ExportedGifCandidate:
         src_h, src_w = seg_frames[0].shape[:2]
         envelope = compute_motion_envelope(
@@ -357,6 +389,34 @@ def run_gif_pipeline(
             primary_subject=clip_primary_subject,
             matched_subjects=clip_matched_subjects,
             expression=clip_expression.to_dict() if clip_expression is not None else None,
+            subtitle=clip_subtitle.to_dict() if clip_subtitle is not None else None,
+        )
+
+    def _eval_segment_subtitle(
+        seg_start_sec: float,
+        seg_end_sec: float,
+        seg_frames: Sequence[np.ndarray],
+        frame_detections: Sequence[Sequence[SubjectDetection]] | None,
+        clip_expression: ExpressionScore | None,
+    ) -> SubtitleEvaluation | None:
+        if not subtitle_active:
+            return None
+        flat_dets: list[SubjectDetection] = []
+        if frame_detections:
+            for dets in frame_detections:
+                flat_dets.extend(dets)
+        sample_idx = _sample_keyframe_indices(len(seg_frames), max_samples=3)
+        sample_rgbs = [seg_frames[idx] for idx in sample_idx]
+        return evaluate_subtitle_for_clip(
+            seg_start_sec,
+            seg_end_sec,
+            profile=sel,
+            track=resolved_sub_track,
+            sample_frames_rgb=sample_rgbs,
+            detections=flat_dets,
+            expression_score=clip_expression,
+            detect_hard_subtitle=detect_hard_subtitle,
+            ocr_detector=ocr_detector,
         )
 
     def _analyze_segment_ai(
@@ -409,9 +469,9 @@ def run_gif_pipeline(
             best_analysis.front_face_score,
         )
 
-    # 启用 AI 且设有 max_exports（非 single_clip）时：先轻量评分精排，再流式重解 Top-K 编码，严禁缓存视频帧
+    # 启用 AI 或字幕评估且设有 max_exports（非 single_clip）时：先轻量评分精排，再流式重解 Top-K 编码
     rank_before_encode = (
-        subject_analyzer is not None
+        (subject_analyzer is not None or subtitle_active)
         and max_exports is not None
         and not single_clip
         and len(clips) > 1
@@ -442,20 +502,41 @@ def run_gif_pipeline(
                 if len(seg_frames) < 2:
                     continue
                 evaluated_clip_count += 1
-                ai_res = _analyze_segment_ai(seg_frames)
-                if ai_res is None:
-                    subject_filtered_count += 1
-                    continue
-                (
-                    frame_dets,
-                    p_subj,
-                    m_subjs,
-                    clip_expr,
-                    has_face,
-                    face_score,
-                ) = ai_res
                 seg_start_sec = seg_timestamps[0]
                 seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
+
+                frame_dets: tuple[tuple[SubjectDetection, ...], ...] | None = None
+                p_subj: str | None = None
+                m_subjs: tuple[str, ...] = ()
+                clip_expr: ExpressionScore | None = None
+                has_face = False
+                face_score = 0.0
+
+                if subject_analyzer is not None:
+                    ai_res = _analyze_segment_ai(seg_frames)
+                    if ai_res is None:
+                        subject_filtered_count += 1
+                        continue
+                    (
+                        frame_dets,
+                        p_subj,
+                        m_subjs,
+                        clip_expr,
+                        has_face,
+                        face_score,
+                    ) = ai_res
+
+                clip_sub = _eval_segment_subtitle(
+                    seg_start_sec, seg_end_sec, seg_frames, frame_dets, clip_expr
+                )
+                if (
+                    clip_sub is not None
+                    and sel.subtitle_strict_filter
+                    and not clip_sub.passed_strict_filter
+                ):
+                    subtitle_filtered_count += 1
+                    continue
+
                 ranked_segments.append(
                     _RankedGifSegment(
                         scene_index=clip.scene_index,
@@ -465,22 +546,37 @@ def run_gif_pipeline(
                         matched_subjects=m_subjs,
                         frame_detections=frame_dets,
                         expression_score=clip_expr,
+                        subtitle_eval=clip_sub,
                         has_front_face=has_face,
                         front_face_score=face_score,
                     )
                 )
 
-        assert max_exports is not None
-        if len(ranked_segments) > max_exports:
-            ranked_segments.sort(
-                key=lambda seg: (
-                    seg.expression_score.match_score * 0.65
+        def _gif_rank_key(seg: _RankedGifSegment) -> float:
+            expr = seg.expression_score
+            sub = seg.subtitle_eval
+            if expr is not None and sub is not None:
+                return (
+                    expr.match_score * 0.42
+                    + sub.combined_score * 0.35
+                    + (0.13 if seg.has_front_face else 0.0)
+                    + seg.front_face_score * 0.06
+                    + min(0.04, expr.dynamic_contrast * 0.1)
+                )
+            if expr is not None:
+                return (
+                    expr.match_score * 0.65
                     + (0.20 if seg.has_front_face else 0.0)
                     + seg.front_face_score * 0.10
-                    + min(0.05, seg.expression_score.dynamic_contrast * 0.1),
-                ),
-                reverse=True,
-            )
+                    + min(0.05, expr.dynamic_contrast * 0.1)
+                )
+            if sub is not None:
+                return sub.combined_score
+            return 0.0
+
+        assert max_exports is not None
+        if len(ranked_segments) > max_exports:
+            ranked_segments.sort(key=_gif_rank_key, reverse=True)
             ranked_segments = ranked_segments[:max_exports]
             ranked_segments.sort(key=lambda seg: seg.start_sec)
 
@@ -506,6 +602,7 @@ def run_gif_pipeline(
                     seg.primary_subject,
                     seg.matched_subjects,
                     seg.expression_score,
+                    seg.subtitle_eval,
                 )
             )
     else:
@@ -567,6 +664,17 @@ def run_gif_pipeline(
                         _face_score,
                     ) = ai_res
 
+                clip_sub = _eval_segment_subtitle(
+                    seg_start_sec, seg_end_sec, seg_frames, frame_detections, clip_expression
+                )
+                if (
+                    clip_sub is not None
+                    and sel.subtitle_strict_filter
+                    and not clip_sub.passed_strict_filter
+                ):
+                    subtitle_filtered_count += 1
+                    continue
+
                 exported_items.append(
                     _encode_segment(
                         clip.scene_index,
@@ -577,6 +685,7 @@ def run_gif_pipeline(
                         clip_primary_subject,
                         clip_matched_subjects,
                         clip_expression,
+                        clip_sub,
                     )
                 )
 
@@ -593,6 +702,7 @@ def run_gif_pipeline(
         subject_filtered_count=subject_filtered_count,
         exported_count=len(exported_items),
         items=tuple(exported_items),
+        subtitle_filtered_count=subtitle_filtered_count,
     )
 
     if manifest_path is not None:

@@ -26,6 +26,7 @@ from anime_meme.core.config import (
     GifCropMode,
     ImageFormat,
     SubjectCategory,
+    SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.env_check import check_environment
@@ -34,6 +35,7 @@ from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_gif_pipeline, run_mvp_pipeline
 from anime_meme.core.scoring import parse_emotion_categories
 from anime_meme.core.subject import OnnxSubjectAnalyzer
+from anime_meme.core.subtitle import RapidOcrHardSubtitleDetector
 from anime_meme.core.vision.models import SamplingConfig
 
 
@@ -228,6 +230,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--emotions",
         default=None,
         help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
+    )
+    extract_parser.add_argument(
+        "--subtitle",
+        default=None,
+        help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
+    )
+    extract_parser.add_argument(
+        "--subtitle-mode",
+        choices=[item.value for item in SubtitleMode],
+        default=None,
+        help="字幕筛选模式：special_priority（默认特殊台词优先）| no_subtitle_priority（无字幕优先）| unlimited（不限制）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-strict",
+        action="store_true",
+        help="开启字幕严格剔除开关（默认关闭，采用软排序防止全硬字幕番剧 0 输出）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-max-occlusion",
+        type=float,
+        default=None,
+        help="字幕区域最大可接受遮挡画面比例（0.0 ~ 1.0，默认 0.25）",
+    )
+    extract_parser.add_argument(
+        "--detect-hard-subtitle",
+        action="store_true",
+        help="无软字幕时启用零模型 OpenCV 底部硬字幕带存在性估算",
+    )
+    extract_parser.add_argument(
+        "--use-ocr",
+        action="store_true",
+        help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
     )
     extract_parser.add_argument(
         "--models-dir",
@@ -431,6 +465,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
     )
     gif_parser.add_argument(
+        "--subtitle",
+        default=None,
+        help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
+    )
+    gif_parser.add_argument(
+        "--subtitle-mode",
+        choices=[item.value for item in SubtitleMode],
+        default=None,
+        help="字幕筛选模式：special_priority（默认特殊台词优先）| no_subtitle_priority（无字幕优先）| unlimited（不限制）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-strict",
+        action="store_true",
+        help="开启字幕严格剔除开关（默认关闭，采用软排序防 0 输出）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-max-occlusion",
+        type=float,
+        default=None,
+        help="字幕区域最大可接受遮挡画面比例（0.0 ~ 1.0，默认 0.25）",
+    )
+    gif_parser.add_argument(
+        "--detect-hard-subtitle",
+        action="store_true",
+        help="无软字幕时启用零模型 OpenCV 底部硬字幕带存在性估算",
+    )
+    gif_parser.add_argument(
+        "--use-ocr",
+        action="store_true",
+        help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
+    )
+    gif_parser.add_argument(
         "--models-dir",
         default="models",
         help="本地 ONNX 模型目录（默认 models）",
@@ -544,6 +610,12 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
     if args.expression_preference is not None:
         selection_updates["expression_preference"] = args.expression_preference
+    if args.subtitle_mode is not None:
+        selection_updates["subtitle_mode"] = SubtitleMode(args.subtitle_mode)
+    if args.subtitle_strict:
+        selection_updates["subtitle_strict_filter"] = True
+    if args.subtitle_max_occlusion is not None:
+        selection_updates["subtitle_max_occlusion"] = args.subtitle_max_occlusion
     parsed_emotions = (
         parse_emotion_categories(args.emotions) if args.emotions is not None else None
     )
@@ -638,6 +710,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
             require_tagger=require_tagger,
         )
 
+    ocr_detector = RapidOcrHardSubtitleDetector() if args.use_ocr else None
+
     report = run_mvp_pipeline(
         args.video,
         config=config,
@@ -646,6 +720,9 @@ def _handle_extract(args: argparse.Namespace) -> int:
         subject_analyzer=subject_analyzer,
         crop_config=crop_config,
         emotions=parsed_emotions,
+        subtitle_path=args.subtitle,
+        detect_hard_subtitle=bool(args.detect_hard_subtitle),
+        ocr_detector=ocr_detector,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
@@ -696,6 +773,12 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
     if args.expression_preference is not None:
         selection_updates["expression_preference"] = args.expression_preference
+    if args.subtitle_mode is not None:
+        selection_updates["subtitle_mode"] = SubtitleMode(args.subtitle_mode)
+    if args.subtitle_strict:
+        selection_updates["subtitle_strict_filter"] = True
+    if args.subtitle_max_occlusion is not None:
+        selection_updates["subtitle_max_occlusion"] = args.subtitle_max_occlusion
     parsed_emotions = (
         parse_emotion_categories(args.emotions) if args.emotions is not None else None
     )
@@ -755,12 +838,17 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
             require_tagger=require_tagger,
         )
 
+    ocr_detector = RapidOcrHardSubtitleDetector() if args.use_ocr else None
+
     report = run_gif_pipeline(
         args.video,
         config=config,
         output_dir=args.output_dir,
         subject_analyzer=subject_analyzer,
         emotions=parsed_emotions,
+        subtitle_path=args.subtitle,
+        detect_hard_subtitle=bool(args.detect_hard_subtitle),
+        ocr_detector=ocr_detector,
         aspect_ratio=args.aspect_ratio,
         crop_padding=args.crop_padding,
         crop_mode=config.export.gif_crop_mode,

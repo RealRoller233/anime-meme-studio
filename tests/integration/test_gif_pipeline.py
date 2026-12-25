@@ -20,6 +20,7 @@ from anime_meme.core.config import (
     MediaExportProfile,
     SelectionProfile,
     SubjectCategory,
+    SubtitleMode,
 )
 from anime_meme.core.pipeline import run_gif_pipeline
 from anime_meme.core.subject import (
@@ -320,3 +321,51 @@ def test_gif_pipeline_ranks_clips_by_expression_preference_low_vs_high(
     assert rep_high.items[0].start_sec >= 1.90
     assert rep_high.items[0].expression is not None
     assert rep_high.items[0].expression["primary_emotion"] == "surprised"
+
+
+def test_gif_pipeline_subtitle_special_priority_vs_no_subtitle(tmp_path: Path) -> None:
+    """端到端验证动图流水线自动加载同目录外挂字幕并按字幕模式精排。"""
+    video_path = _create_two_reverse_shots_video(tmp_path / "gif_sub.mp4")
+    srt_path = tmp_path / "gif_sub.srt"
+    # 仅镜头 A（0~1.8s）带高价值吐槽字幕，镜头 B（2.0~4.0s）干净无字幕
+    srt_path.write_text(
+        "1\n00:00:00,200 --> 00:00:01,800\n什么？！住手！\n",
+        encoding="utf-8",
+    )
+
+    exp_profile = MediaExportProfile(
+        animated_format=AnimatedFormat.GIF,
+        gif_fps=10,
+        gif_max_duration_sec=4.0,
+        gif_max_size_mb=None,
+    )
+
+    cfg_special = AppConfig(
+        selection=SelectionProfile(subtitle_mode=SubtitleMode.SPECIAL_PRIORITY),
+        export=exp_profile,
+    )
+    rep_special = run_gif_pipeline(
+        video_path,
+        config=cfg_special,
+        output_dir=tmp_path / "gif_sub_special",
+        max_exports=1,
+    )
+    assert rep_special.exported_count == 1
+    assert rep_special.items[0].end_sec <= 2.15
+    assert rep_special.items[0].subtitle is not None
+    assert rep_special.items[0].subtitle["semantic"]["is_special"] is True
+
+    cfg_no_sub = AppConfig(
+        selection=SelectionProfile(subtitle_mode=SubtitleMode.NO_SUBTITLE_PRIORITY),
+        export=exp_profile,
+    )
+    rep_no_sub = run_gif_pipeline(
+        video_path,
+        config=cfg_no_sub,
+        output_dir=tmp_path / "gif_sub_none",
+        max_exports=1,
+    )
+    assert rep_no_sub.exported_count == 1
+    assert rep_no_sub.items[0].start_sec >= 1.90
+    assert rep_no_sub.items[0].subtitle is not None
+    assert rep_no_sub.items[0].subtitle["presence"]["has_subtitle"] is False

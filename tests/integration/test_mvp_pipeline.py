@@ -24,6 +24,7 @@ from anime_meme.core.config import (
     MediaExportProfile,
     SelectionProfile,
     SubjectCategory,
+    SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.pipeline import run_mvp_pipeline
@@ -475,4 +476,78 @@ def test_mvp_pipeline_ranks_by_expression_preference_low_vs_high(
     assert all(
         item.expression is not None and item.expression["primary_emotion"] == "calm"
         for item in rep_calm_only.items
+    )
+
+
+def test_mvp_pipeline_subtitle_modes_special_vs_no_subtitle_and_strict(
+    tmp_path: Path,
+) -> None:
+    """端到端验证静态图流水线的字幕双维度筛选：特殊字幕优先 / 无字幕优先 / 严格剔除。"""
+    video_path = _create_hd_test_video(tmp_path / "sub_e2e.mp4")
+    srt_path = tmp_path / "sub_e2e.srt"
+    # 仅前半段（1.0~2.5s 对应镜头 1 静止亮场）配高价值特殊台词，后半段（3.0~4.5s）无字幕
+    srt_path.write_text(
+        "1\n00:00:00,800 --> 00:00:02,600\n什么？！不可能！\n",
+        encoding="utf-8",
+    )
+
+    # 1. special_priority + max_exports=1 -> 必选带高价值台词的帧，并写入 manifest 与 PNG 元数据
+    cfg_special = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subtitle_mode=SubtitleMode.SPECIAL_PRIORITY,
+            subtitle_strict_filter=False,
+        )
+    )
+    rep_special = run_mvp_pipeline(
+        video_path,
+        config=cfg_special,
+        output_dir=tmp_path / "sub_special",
+        max_exports=1,
+    )
+    assert rep_special.exported_count == 1
+    sub_info = rep_special.items[0].subtitle
+    assert sub_info is not None
+    assert sub_info["presence"]["has_subtitle"] is True
+    assert sub_info["semantic"]["is_special"] is True
+    assert "不可能" in sub_info["semantic"]["text"]
+    with Image.open(rep_special.items[0].file_path) as loaded:
+        assert "不可能" in (loaded.info.get("subtitle_text") or "")
+
+    # 2. no_subtitle_priority + max_exports=1 -> 必选干净无字幕帧
+    cfg_no_sub = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subtitle_mode=SubtitleMode.NO_SUBTITLE_PRIORITY,
+            subtitle_strict_filter=False,
+        )
+    )
+    rep_no_sub = run_mvp_pipeline(
+        video_path,
+        config=cfg_no_sub,
+        output_dir=tmp_path / "sub_none",
+        max_exports=1,
+    )
+    assert rep_no_sub.exported_count == 1
+    assert rep_no_sub.items[0].subtitle is not None
+    assert rep_no_sub.items[0].subtitle["presence"]["has_subtitle"] is False
+
+    # 3. no_subtitle_priority + strict=True -> 严格剔除所有含字幕帧
+    cfg_strict = AppConfig(
+        selection=SelectionProfile(
+            analysis_preset=AnalysisPreset.ACCURATE,
+            subtitle_mode=SubtitleMode.NO_SUBTITLE_PRIORITY,
+            subtitle_strict_filter=True,
+        )
+    )
+    rep_strict = run_mvp_pipeline(
+        video_path,
+        config=cfg_strict,
+        output_dir=tmp_path / "sub_strict",
+    )
+    assert rep_strict.subtitle_filtered_count >= 1
+    assert rep_strict.exported_count >= 1
+    assert all(
+        item.subtitle is not None and item.subtitle["presence"]["has_subtitle"] is False
+        for item in rep_strict.items
     )

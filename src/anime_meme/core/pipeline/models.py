@@ -54,6 +54,7 @@ class ExportedCandidate:
     top_tags: tuple[tuple[str, float], ...] = ()
     crop_region: dict[str, Any] | None = None
     expression: dict[str, Any] | None = None
+    subtitle: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 manifest.json 的字典。"""
@@ -91,6 +92,8 @@ class ExportedCandidate:
             data["crop_region"] = self.crop_region
         if self.expression is not None:
             data["expression"] = self.expression
+        if self.subtitle is not None:
+            data["subtitle"] = self.subtitle
         return data
 
 
@@ -126,6 +129,7 @@ class MvpPipelineReport:
     exported_count: int
     items: tuple[ExportedCandidate, ...]
     subject_filtered_count: int = 0
+    subtitle_filtered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """转换为完整可序列化的字典结构。"""
@@ -144,6 +148,7 @@ class MvpPipelineReport:
                 "sampled_count": self.sampled_count,
                 "dedup_dropped_count": self.dedup_dropped_count,
                 "subject_filtered_count": self.subject_filtered_count,
+                "subtitle_filtered_count": self.subtitle_filtered_count,
                 "exported_count": self.exported_count,
             },
             "items": [item.to_dict() for item in self.items],
