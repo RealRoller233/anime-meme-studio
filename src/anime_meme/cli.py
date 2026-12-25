@@ -26,6 +26,7 @@ from anime_meme.core.config import (
     GifCropMode,
     ImageFormat,
     SubjectCategory,
+    SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy, StaticCropConfig
 from anime_meme.core.env_check import check_environment
@@ -34,6 +35,12 @@ from anime_meme.core.logging_setup import setup_logging
 from anime_meme.core.pipeline import run_gif_pipeline, run_mvp_pipeline
 from anime_meme.core.scoring import parse_emotion_categories
 from anime_meme.core.subject import OnnxSubjectAnalyzer
+from anime_meme.core.subtitle import (
+    RapidOcrHardSubtitleDetector,
+    discover_external_subtitle,
+    list_embedded_subtitles,
+    select_best_embedded_subtitle,
+)
 from anime_meme.core.vision.models import SamplingConfig
 
 
@@ -228,6 +235,54 @@ def build_parser() -> argparse.ArgumentParser:
         "--emotions",
         default=None,
         help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
+    )
+    extract_parser.add_argument(
+        "--subtitle",
+        default=None,
+        help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
+    )
+    extract_parser.add_argument(
+        "--subtitle-track",
+        type=int,
+        default=None,
+        help="显式选用视频容器内嵌第 N 条软字幕轨（0-based，可先用 anime-meme subtitles 查看轨号）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-mode",
+        choices=[item.value for item in SubtitleMode],
+        default=None,
+        help="字幕筛选模式：special_priority（默认特殊台词优先）| no_subtitle_priority（无字幕优先）| unlimited（不限制）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-strict",
+        action="store_true",
+        help="开启字幕严格剔除开关（默认关闭，采用软排序防止全硬字幕番剧 0 输出）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-max-occlusion",
+        type=float,
+        default=None,
+        help="字幕区域最大可接受遮挡画面比例（0.0 ~ 1.0，默认 0.25）",
+    )
+    extract_parser.add_argument(
+        "--detect-hard-subtitle",
+        action="store_true",
+        help="无软字幕时启用零模型 OpenCV 底部硬字幕带存在性估算",
+    )
+    extract_parser.add_argument(
+        "--use-ocr",
+        action="store_true",
+        help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
+    )
+    extract_parser.add_argument(
+        "--burn-subtitle",
+        action="store_true",
+        help="将外挂/内嵌软字幕以白字黑边渲染（烧录）到导出图片底部（先裁剪再配字，默认关闭不改原图）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-font",
+        default=None,
+        help="配合 --burn-subtitle 使用的自定义字体文件路径（.ttf/.ttc/.otf，默认自动寻找系统中文字体）",
     )
     extract_parser.add_argument(
         "--models-dir",
@@ -431,6 +486,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选按情绪筛选（逗号分隔：calm,happy,surprised,angry,sad,shy,sleepy,confused,smug）",
     )
     gif_parser.add_argument(
+        "--subtitle",
+        default=None,
+        help="可选外挂字幕文件路径（.ass/.ssa/.srt）；不指定时自动探测同目录同名外挂或内嵌文本软字幕",
+    )
+    gif_parser.add_argument(
+        "--subtitle-track",
+        type=int,
+        default=None,
+        help="显式选用视频容器内嵌第 N 条软字幕轨（0-based，可先用 anime-meme subtitles 查看轨号）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-mode",
+        choices=[item.value for item in SubtitleMode],
+        default=None,
+        help="字幕筛选模式：special_priority（默认特殊台词优先）| no_subtitle_priority（无字幕优先）| unlimited（不限制）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-strict",
+        action="store_true",
+        help="开启字幕严格剔除开关（默认关闭，采用软排序防 0 输出）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-max-occlusion",
+        type=float,
+        default=None,
+        help="字幕区域最大可接受遮挡画面比例（0.0 ~ 1.0，默认 0.25）",
+    )
+    gif_parser.add_argument(
+        "--detect-hard-subtitle",
+        action="store_true",
+        help="无软字幕时启用零模型 OpenCV 底部硬字幕带存在性估算",
+    )
+    gif_parser.add_argument(
+        "--use-ocr",
+        action="store_true",
+        help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
+    )
+    gif_parser.add_argument(
+        "--burn-subtitle",
+        action="store_true",
+        help="将外挂/内嵌软字幕按帧时间戳同步渲染（烧录）到导出动图底部（先裁剪再配字，默认关闭）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-font",
+        default=None,
+        help="配合 --burn-subtitle 使用的自定义字体文件路径（.ttf/.ttc/.otf，默认自动寻找系统中文字体）",
+    )
+    gif_parser.add_argument(
         "--models-dir",
         default="models",
         help="本地 ONNX 模型目录（默认 models）",
@@ -456,6 +559,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-level",
         default=None,
         help="覆盖日志输出级别（DEBUG/INFO/WARNING/ERROR）",
+    )
+
+    # 子命令 5：subtitles（像播放器一样列出 MKV/MP4 内嵌字幕轨与同目录外挂字幕）
+    sub_parser = subparsers.add_parser(
+        "subtitles",
+        help="查看视频内嵌的多条字幕轨（编号/语言/标题/格式）及同目录外挂字幕，便于配合 --subtitle-track 选轨",
+    )
+    sub_parser.add_argument(
+        "video",
+        help="输入本地视频文件路径（如 .mkv / .mp4）",
+    )
+    sub_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出全部轨道信息",
     )
 
     return parser
@@ -544,6 +662,12 @@ def _handle_extract(args: argparse.Namespace) -> int:
         selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
     if args.expression_preference is not None:
         selection_updates["expression_preference"] = args.expression_preference
+    if args.subtitle_mode is not None:
+        selection_updates["subtitle_mode"] = SubtitleMode(args.subtitle_mode)
+    if args.subtitle_strict:
+        selection_updates["subtitle_strict_filter"] = True
+    if args.subtitle_max_occlusion is not None:
+        selection_updates["subtitle_max_occlusion"] = args.subtitle_max_occlusion
     parsed_emotions = (
         parse_emotion_categories(args.emotions) if args.emotions is not None else None
     )
@@ -638,6 +762,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
             require_tagger=require_tagger,
         )
 
+    ocr_detector = RapidOcrHardSubtitleDetector() if args.use_ocr else None
+
     report = run_mvp_pipeline(
         args.video,
         config=config,
@@ -646,6 +772,12 @@ def _handle_extract(args: argparse.Namespace) -> int:
         subject_analyzer=subject_analyzer,
         crop_config=crop_config,
         emotions=parsed_emotions,
+        subtitle_path=args.subtitle,
+        subtitle_stream_index=args.subtitle_track,
+        detect_hard_subtitle=bool(args.detect_hard_subtitle),
+        ocr_detector=ocr_detector,
+        burn_subtitle=bool(args.burn_subtitle),
+        subtitle_font_path=args.subtitle_font,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
@@ -667,6 +799,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
         + "）"
     )
     print(f"  - 导出数量 : {report.exported_count} 张")
+    if report.subtitle_summary is not None:
+        print(f"  - 字幕来源 : {report.subtitle_summary}")
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
@@ -696,6 +830,12 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         selection_updates["expression_preference"] = EXPRESSION_PRESET_VALUES[preset_enum]
     if args.expression_preference is not None:
         selection_updates["expression_preference"] = args.expression_preference
+    if args.subtitle_mode is not None:
+        selection_updates["subtitle_mode"] = SubtitleMode(args.subtitle_mode)
+    if args.subtitle_strict:
+        selection_updates["subtitle_strict_filter"] = True
+    if args.subtitle_max_occlusion is not None:
+        selection_updates["subtitle_max_occlusion"] = args.subtitle_max_occlusion
     parsed_emotions = (
         parse_emotion_categories(args.emotions) if args.emotions is not None else None
     )
@@ -755,12 +895,20 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
             require_tagger=require_tagger,
         )
 
+    ocr_detector = RapidOcrHardSubtitleDetector() if args.use_ocr else None
+
     report = run_gif_pipeline(
         args.video,
         config=config,
         output_dir=args.output_dir,
         subject_analyzer=subject_analyzer,
         emotions=parsed_emotions,
+        subtitle_path=args.subtitle,
+        subtitle_stream_index=args.subtitle_track,
+        detect_hard_subtitle=bool(args.detect_hard_subtitle),
+        ocr_detector=ocr_detector,
+        burn_subtitle=bool(args.burn_subtitle),
+        subtitle_font_path=args.subtitle_font,
         aspect_ratio=args.aspect_ratio,
         crop_padding=args.crop_padding,
         crop_mode=config.export.gif_crop_mode,
@@ -786,9 +934,65 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         )
     )
     print(f"  - 导出动图 : {report.exported_count} 个（格式: {config.export.animated_format.value}）")
+    if report.subtitle_summary is not None:
+        print(f"  - 字幕来源 : {report.subtitle_summary}")
     print(f"  - 输出目录 : {report.output_dir}")
     if report.manifest_path is not None:
         print(f"  - 清单文件 : {report.manifest_path}")
+    return 0
+
+
+def _handle_subtitles(args: argparse.Namespace) -> int:
+    """执行 subtitles 子命令，列出 MKV/MP4 内嵌全部字幕轨与同目录外挂字幕。"""
+    streams = list_embedded_subtitles(args.video)
+    recommended = select_best_embedded_subtitle(streams)
+    sidecar = discover_external_subtitle(args.video)
+
+    if args.json:
+        payload = {
+            "video": str(args.video),
+            "sidecar_external": str(sidecar) if sidecar else None,
+            "recommended_track_index": (
+                recommended.stream_index if recommended is not None else None
+            ),
+            "embedded_tracks": [item.to_dict() for item in streams],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"视频字幕轨道检查: {args.video}")
+    if sidecar is not None:
+        print(f"  - 同目录外挂字幕 : {sidecar.name}")
+    if not streams:
+        print("  - 容器内嵌字幕轨 : 未检测到内嵌字幕轨")
+        return 0
+
+    print(f"  - 容器内嵌字幕轨（共 {len(streams)} 条）:")
+    for item in streams:
+        kind_tag = "文本软字幕-支持筛选与烧录" if item.is_text else "位图字幕-不支持纯文本解析"
+        rec_tag = (
+            " [推荐]"
+            if recommended is not None and item.stream_index == recommended.stream_index
+            else ""
+        )
+        def_tag = " [默认轨]" if item.is_default else ""
+        lang_str = item.language or "-"
+        title_str = item.title or "-"
+        print(
+            f"    #{item.stream_index} | codec={item.codec:<18} | lang={lang_str:<5} | "
+            f"title={title_str} | {kind_tag}{def_tag}{rec_tag}"
+        )
+
+    if recommended is not None:
+        print(
+            f"\n选轨示例：在 extract 或 extract-gif 中加上 "
+            f"`--subtitle-track {recommended.stream_index} --burn-subtitle`"
+        )
+    else:
+        print(
+            "\n提示：该视频内嵌字幕均为蓝光位图字幕（如 PGS/VobSub），"
+            "可改用外挂 `--subtitle xxx.ass` 或开启 `--detect-hard-subtitle` / `--use-ocr`。"
+        )
     return 0
 
 
@@ -806,6 +1010,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_extract(args)
         if args.command == "extract-gif":
             return _handle_extract_gif(args)
+        if args.command == "subtitles":
+            return _handle_subtitles(args)
         parser.error(f"未知子命令: {args.command}")
         return 2
     except AnimeMemeError as exc:

@@ -34,6 +34,16 @@ from anime_meme.core.scoring import (
 )
 from anime_meme.core.subject.analyzer import SubjectAnalyzerProtocol
 from anime_meme.core.subject.models import FrameSubjectAnalysis
+from anime_meme.core.subtitle import (
+    HardSubtitleOcrProtocol,
+    SubtitleEvaluation,
+    SubtitleRenderConfig,
+    SubtitleTrack,
+    evaluate_subtitle_for_frame,
+    load_subtitle_for_video,
+    render_subtitle_on_frame,
+    resolve_subtitle_font_path,
+)
 from anime_meme.core.video.reader import iter_frames_at_timestamps, probe_video
 from anime_meme.core.video.scene_detector import detect_scenes
 from anime_meme.core.vision.models import SamplingConfig
@@ -69,6 +79,18 @@ def _sanitize_stem(stem: str) -> str:
     return cleaned[:48] if cleaned else "video"
 
 
+def _format_subtitle_summary(track: SubtitleTrack | None) -> str | None:
+    """格式化已加载软字幕轨道的可读摘要，便于终端展示与排查。"""
+    if track is None:
+        return None
+    if track.source.value == "embedded":
+        idx_str = f"#{track.stream_index}" if track.stream_index is not None else "自动"
+        meta = " / ".join(part for part in (track.title, track.language) if part) or "未知语言"
+        return f"内嵌软字幕轨 {idx_str} [{meta}]（有效对白 {len(track.cues)} 条）"
+    name = track.source_path.name if track.source_path is not None else "外挂字幕"
+    return f"外挂软字幕 {name}（有效对白 {len(track.cues)} 条）"
+
+
 def run_mvp_pipeline(
     video_path: str | Path,
     *,
@@ -78,6 +100,14 @@ def run_mvp_pipeline(
     subject_analyzer: SubjectAnalyzerProtocol | None = None,
     crop_config: StaticCropConfig | None = None,
     emotions: Sequence[EmotionCategory] | None = None,
+    subtitle_path: str | Path | None = None,
+    subtitle_stream_index: int | None = None,
+    subtitle_track: SubtitleTrack | None = None,
+    auto_load_subtitle: bool = True,
+    detect_hard_subtitle: bool = False,
+    ocr_detector: HardSubtitleOcrProtocol | None = None,
+    burn_subtitle: bool = False,
+    subtitle_font_path: str | Path | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
 ) -> MvpPipelineReport:
@@ -134,12 +164,30 @@ def run_mvp_pipeline(
         metadata.duration_sec,
     )
 
-    # 2. 镜头切分
+    # 2. 镜头切分与软字幕加载（优先外挂 > 同目录自动发现 > 容器内嵌软字幕）
     scenes = detect_scenes(
         metadata.path,
         start_sec=effective_config.selection.start_sec,
         end_sec=effective_config.selection.end_sec,
     )
+    resolved_sub_track: SubtitleTrack | None = subtitle_track
+    if resolved_sub_track is None and (
+        auto_load_subtitle or subtitle_path is not None or subtitle_stream_index is not None
+    ):
+        resolved_sub_track = load_subtitle_for_video(
+            metadata.path,
+            external_subtitle_path=subtitle_path,
+            embedded_stream_index=subtitle_stream_index,
+            auto_discover_external=auto_load_subtitle,
+            allow_embedded=auto_load_subtitle,
+        )
+    subtitle_active = bool(
+        resolved_sub_track is not None or detect_hard_subtitle or ocr_detector is not None
+    )
+    resolved_render_cfg: SubtitleRenderConfig | None = None
+    if burn_subtitle:
+        font_path = resolve_subtitle_font_path(subtitle_font_path)
+        resolved_render_cfg = SubtitleRenderConfig(font_path=font_path)
 
     # 3 & 4. 第一阶段：低清流式抽帧 + 便宜质检 + 两级粗去重（不缓存原图）
     deduplicator = CoarseDeduplicator.from_selection_profile(effective_config.selection)
@@ -176,15 +224,17 @@ def run_mvp_pipeline(
         )
         if (
             subject_analyzer is None
+            and not subtitle_active
             and max_exports is not None
             and len(pending_exports) >= max_exports
         ):
             logger.info("已达到 max_exports=%d 上限，提前结束初筛扫描。", max_exports)
             break
 
-    # 5. 第二阶段：按升序时间戳回取原分辨率帧（可选跑 AI 主体筛选 + 正脸优先）并编码导出
+    # 5. 第二阶段：按升序时间戳回取原分辨率帧（可选 AI 主体/表情 + 字幕双维度筛选）并编码导出
     exported_items: list[ExportedCandidate] = []
     subject_filtered_count = 0
+    subtitle_filtered_count = 0
     safe_stem = _sanitize_stem(metadata.path.stem)
     file_ext = _FORMAT_EXTENSIONS[effective_config.export.image_format]
 
@@ -193,6 +243,7 @@ def run_mvp_pipeline(
         hq_rgb: object,
         analysis: FrameSubjectAnalysis | None,
         expression_score: ExpressionScore | None = None,
+        subtitle_eval: SubtitleEvaluation | None = None,
         crop_region: CropRegion | None = None,
         suffix: str = "",
     ) -> ExportedCandidate:
@@ -221,6 +272,11 @@ def run_mvp_pipeline(
             png_metadata["expression_intensity"] = f"{expression_score.intensity:.4f}"
             png_metadata["expression_match"] = f"{expression_score.match_score:.4f}"
             png_metadata["primary_emotion"] = expression_score.primary_emotion.value
+        if subtitle_eval is not None:
+            png_metadata["subtitle_mode"] = subtitle_eval.mode.value
+            png_metadata["subtitle_score"] = f"{subtitle_eval.combined_score:.4f}"
+            if subtitle_eval.semantic.text:
+                png_metadata["subtitle_text"] = subtitle_eval.semantic.text
 
         img_to_save = hq_rgb
         if crop_region is not None:
@@ -234,6 +290,19 @@ def run_mvp_pipeline(
             png_metadata["crop_box"] = (
                 f"{crop_region.x1},{crop_region.y1},{crop_region.x2},{crop_region.y2}"
             )
+
+        # 先裁剪再烧录软字幕：确保即使 1:1 头像裁剪，台词也完整居中显示在底部不被裁掉
+        if (
+            burn_subtitle
+            and subtitle_eval is not None
+            and subtitle_eval.semantic.text
+        ):
+            img_to_save = render_subtitle_on_frame(
+                img_to_save,  # type: ignore[arg-type]
+                subtitle_eval.semantic.text,
+                config=resolved_render_cfg,
+            )
+            png_metadata["subtitle_burned"] = "true"
 
         saved = save_static_image(
             img_to_save,  # type: ignore[arg-type]
@@ -276,6 +345,7 @@ def run_mvp_pipeline(
             top_tags=analysis.top_tags if analysis is not None else (),
             crop_region=crop_region.to_dict() if crop_region is not None else None,
             expression=expression_score.to_dict() if expression_score is not None else None,
+            subtitle=subtitle_eval.to_dict() if subtitle_eval is not None else None,
         )
 
     def _export_frame_with_crop(
@@ -283,11 +353,18 @@ def run_mvp_pipeline(
         hq_rgb: object,
         analysis: FrameSubjectAnalysis | None,
         expression_score: ExpressionScore | None = None,
+        subtitle_eval: SubtitleEvaluation | None = None,
     ) -> int:
         """按 crop_config 导出一帧的 0/1/N 张图，返回因严格目标未命中而跳过的计数。"""
         if crop_config is None:
             exported_items.append(
-                _export_one(pending, hq_rgb, analysis, expression_score=expression_score)
+                _export_one(
+                    pending,
+                    hq_rgb,
+                    analysis,
+                    expression_score=expression_score,
+                    subtitle_eval=subtitle_eval,
+                )
             )
             return 0
 
@@ -306,6 +383,7 @@ def run_mvp_pipeline(
                     hq_rgb,
                     analysis,
                     expression_score=expression_score,
+                    subtitle_eval=subtitle_eval,
                     crop_region=region,
                     suffix=suffix,
                 )
@@ -314,70 +392,147 @@ def run_mvp_pipeline(
                 break
         return 0
 
+    def _eval_frame_subtitle(
+        pending: _PendingExportMeta,
+        hq_rgb: object,
+        analysis: FrameSubjectAnalysis | None,
+        expression_score: ExpressionScore | None,
+    ) -> SubtitleEvaluation | None:
+        if not subtitle_active:
+            return None
+        return evaluate_subtitle_for_frame(
+            pending.timestamp_sec,
+            profile=effective_config.selection,
+            track=resolved_sub_track,
+            frame_rgb=hq_rgb,  # type: ignore[arg-type]
+            detections=analysis.detections if analysis is not None else (),
+            expression_score=expression_score,
+            detect_hard_subtitle=detect_hard_subtitle,
+            ocr_detector=ocr_detector,
+        )
+
     if pending_exports:
         target_timestamps = [item.timestamp_sec for item in pending_exports]
         hq_frames = iter_frames_at_timestamps(metadata.path, target_timestamps)
 
-        if subject_analyzer is None:
+        if subject_analyzer is None and not subtitle_active:
             for pending, hq_frame in zip(pending_exports, hq_frames):
                 subject_filtered_count += _export_frame_with_crop(pending, hq_frame.rgb, None)
                 if max_exports is not None and len(exported_items) >= max_exports:
                     break
         elif max_exports is None:
-            # 无需按上限重排时：流式边做 AI 主体+表情过滤与裁剪边落盘，零图像数组累积
+            # 无需按上限重排时：流式边做 AI/字幕过滤与裁剪边落盘，零图像数组累积
             for pending, hq_frame in zip(pending_exports, hq_frames):
-                analysis = subject_analyzer.analyze(hq_frame.rgb)
-                if not analysis.matches_profile(effective_config.selection):
-                    subject_filtered_count += 1
+                analysis: FrameSubjectAnalysis | None = None
+                expr_score: ExpressionScore | None = None
+                if subject_analyzer is not None:
+                    analysis = subject_analyzer.analyze(hq_frame.rgb)
+                    if not analysis.matches_profile(effective_config.selection):
+                        subject_filtered_count += 1
+                        continue
+                    expr_score = evaluate_expression_from_analysis(
+                        analysis, effective_config.selection
+                    )
+                    if not expr_score.matches_emotions(emotions):
+                        subject_filtered_count += 1
+                        continue
+
+                sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
+                if (
+                    sub_eval is not None
+                    and effective_config.selection.subtitle_strict_filter
+                    and not sub_eval.passed_strict_filter
+                ):
+                    subtitle_filtered_count += 1
                     continue
-                expr_score = evaluate_expression_from_analysis(
-                    analysis, effective_config.selection
-                )
-                if not expr_score.matches_emotions(emotions):
-                    subject_filtered_count += 1
-                    continue
+
                 subject_filtered_count += _export_frame_with_crop(
-                    pending, hq_frame.rgb, analysis, expression_score=expr_score
+                    pending,
+                    hq_frame.rgb,
+                    analysis,
+                    expression_score=expr_score,
+                    subtitle_eval=sub_eval,
                 )
         else:
-            # 启用 AI 且设有 max_exports 时：仅缓存轻量元数据，按表情偏好匹配 + 正脸清晰度综合精排
+            # 启用 AI 或字幕评估且设有 max_exports 时：仅缓存轻量元数据，按表情 + 字幕 + 正脸综合精排
             matched_records: list[
-                tuple[_PendingExportMeta, FrameSubjectAnalysis, ExpressionScore]
+                tuple[
+                    _PendingExportMeta,
+                    FrameSubjectAnalysis | None,
+                    ExpressionScore | None,
+                    SubtitleEvaluation | None,
+                ]
             ] = []
             for pending, hq_frame in zip(pending_exports, hq_frames):
-                analysis = subject_analyzer.analyze(hq_frame.rgb)
-                if not analysis.matches_profile(effective_config.selection):
-                    subject_filtered_count += 1
+                analysis = None
+                expr_score = None
+                if subject_analyzer is not None:
+                    analysis = subject_analyzer.analyze(hq_frame.rgb)
+                    if not analysis.matches_profile(effective_config.selection):
+                        subject_filtered_count += 1
+                        continue
+                    expr_score = evaluate_expression_from_analysis(
+                        analysis, effective_config.selection
+                    )
+                    if not expr_score.matches_emotions(emotions):
+                        subject_filtered_count += 1
+                        continue
+
+                sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
+                if (
+                    sub_eval is not None
+                    and effective_config.selection.subtitle_strict_filter
+                    and not sub_eval.passed_strict_filter
+                ):
+                    subtitle_filtered_count += 1
                     continue
-                expr_score = evaluate_expression_from_analysis(
-                    analysis, effective_config.selection
-                )
-                if not expr_score.matches_emotions(emotions):
-                    subject_filtered_count += 1
-                    continue
-                matched_records.append((pending, analysis, expr_score))
+                matched_records.append((pending, analysis, expr_score, sub_eval))
+
+            def _rank_key(
+                rec: tuple[
+                    _PendingExportMeta,
+                    FrameSubjectAnalysis | None,
+                    ExpressionScore | None,
+                    SubtitleEvaluation | None,
+                ],
+            ) -> tuple[float, float]:
+                pend, ana, expr, sub = rec
+                if expr is not None and sub is not None and ana is not None:
+                    composite = (
+                        expr.match_score * 0.40
+                        + sub.combined_score * 0.35
+                        + (0.15 if ana.has_front_face else 0.0)
+                        + ana.front_face_score * 0.10
+                    )
+                elif expr is not None and ana is not None:
+                    composite = (
+                        expr.match_score * 0.60
+                        + (0.25 if ana.has_front_face else 0.0)
+                        + ana.front_face_score * 0.15
+                    )
+                elif sub is not None:
+                    composite = sub.combined_score
+                else:
+                    composite = 0.0
+                return (composite, pend.sharpness)
 
             if len(matched_records) > max_exports:
-                matched_records.sort(
-                    key=lambda triple: (
-                        triple[2].match_score * 0.60
-                        + (0.25 if triple[1].has_front_face else 0.0)
-                        + triple[1].front_face_score * 0.15,
-                        triple[0].sharpness,
-                    ),
-                    reverse=True,
-                )
+                matched_records.sort(key=_rank_key, reverse=True)
                 matched_records = matched_records[:max_exports]
-                matched_records.sort(key=lambda triple: triple[0].timestamp_sec)
+                matched_records.sort(key=lambda rec: rec[0].timestamp_sec)
 
             if matched_records:
-                final_timestamps = [triple[0].timestamp_sec for triple in matched_records]
+                final_timestamps = [rec[0].timestamp_sec for rec in matched_records]
                 final_frames = iter_frames_at_timestamps(metadata.path, final_timestamps)
-                for (pending, analysis, expr_score), hq_frame in zip(
+                for (pending, analysis, expr_score, sub_eval), hq_frame in zip(
                     matched_records, final_frames
                 ):
                     subject_filtered_count += _export_frame_with_crop(
-                        pending, hq_frame.rgb, analysis, expression_score=expr_score
+                        pending,
+                        hq_frame.rgb,
+                        analysis,
+                        expression_score=expr_score,
+                        subtitle_eval=sub_eval,
                     )
                     if len(exported_items) >= max_exports:
                         break
@@ -397,6 +552,8 @@ def run_mvp_pipeline(
         exported_count=len(exported_items),
         items=tuple(exported_items),
         subject_filtered_count=subject_filtered_count,
+        subtitle_filtered_count=subtitle_filtered_count,
+        subtitle_summary=_format_subtitle_summary(resolved_sub_track),
     )
 
     if manifest_path is not None:
