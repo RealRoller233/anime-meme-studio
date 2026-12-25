@@ -45,9 +45,12 @@ from anime_meme.core.subject import (
 from anime_meme.core.subtitle import (
     HardSubtitleOcrProtocol,
     SubtitleEvaluation,
+    SubtitleRenderConfig,
     SubtitleTrack,
     evaluate_subtitle_for_clip,
     load_subtitle_for_video,
+    render_subtitle_on_frame,
+    resolve_subtitle_font_path,
 )
 from anime_meme.core.video.reader import iter_video_frames, probe_video
 from anime_meme.core.video.scene_detector import detect_scenes
@@ -203,6 +206,8 @@ def run_gif_pipeline(
     auto_load_subtitle: bool = True,
     detect_hard_subtitle: bool = False,
     ocr_detector: HardSubtitleOcrProtocol | None = None,
+    burn_subtitle: bool = False,
+    subtitle_font_path: str | Path | None = None,
     aspect_ratio: str | None = None,
     crop_padding: float | None = None,
     crop_mode: GifCropMode | None = None,
@@ -262,6 +267,10 @@ def run_gif_pipeline(
     subtitle_active = bool(
         resolved_sub_track is not None or detect_hard_subtitle or ocr_detector is not None
     )
+    resolved_render_cfg: SubtitleRenderConfig | None = None
+    if burn_subtitle:
+        font_path = resolve_subtitle_font_path(subtitle_font_path)
+        resolved_render_cfg = SubtitleRenderConfig(font_path=font_path)
 
     # 1. 确定候选动作片段列表
     if single_clip:
@@ -318,6 +327,7 @@ def run_gif_pipeline(
     def _encode_segment(
         scene_index: int,
         seg_frames: Sequence[np.ndarray],
+        seg_timestamps: Sequence[float],
         seg_start_sec: float,
         seg_end_sec: float,
         frame_detections: Sequence[Sequence[SubjectDetection]] | None,
@@ -344,14 +354,32 @@ def run_gif_pipeline(
             crop_mode=crop_mode,
         )
         # 仅在原分辨率上裁剪（保留全清晰度），最终缩放交由 FFmpeg scale=...:flags=lanczos 一步完成
-        cropped_frames = [
-            apply_crop(
+        cropped_frames: list[np.ndarray] = []
+        for idx, frame in enumerate(seg_frames):
+            cropped = apply_crop(
                 frame,
                 plan.crop_region,
                 padding_fill_mode=plan.output_canvas.padding_fill_mode,
             )
-            for frame in seg_frames
-        ]
+            if burn_subtitle:
+                frame_text = ""
+                if resolved_sub_track is not None and idx < len(seg_timestamps):
+                    live_cues = resolved_sub_track.query_at(seg_timestamps[idx])
+                    seen_lines: list[str] = []
+                    for cue in live_cues:
+                        t = cue.text.strip()
+                        if t and t not in seen_lines:
+                            seen_lines.append(t)
+                    frame_text = " / ".join(seen_lines)
+                elif clip_subtitle is not None and clip_subtitle.semantic.text:
+                    frame_text = clip_subtitle.semantic.text
+                if frame_text:
+                    cropped = render_subtitle_on_frame(
+                        cropped,
+                        frame_text,
+                        config=resolved_render_cfg,
+                    )
+            cropped_frames.append(cropped)
 
         start_ms = int(round(seg_start_sec * 1000))
         end_ms = int(round(seg_end_sec * 1000))
@@ -581,21 +609,23 @@ def run_gif_pipeline(
             ranked_segments.sort(key=lambda seg: seg.start_sec)
 
         for seg in ranked_segments:
-            re_frames = [
-                f.rgb
-                for f in iter_video_frames(
+            re_decoded = list(
+                iter_video_frames(
                     metadata.path,
                     start_sec=seg.start_sec,
                     end_sec=seg.end_sec,
                     sample_fps=float(exp.gif_fps),
                 )
-            ]
-            if len(re_frames) < 2:
+            )
+            if len(re_decoded) < 2:
                 continue
+            re_frames = [f.rgb for f in re_decoded]
+            re_timestamps = [f.timestamp_sec for f in re_decoded]
             exported_items.append(
                 _encode_segment(
                     seg.scene_index,
                     re_frames,
+                    re_timestamps,
                     seg.start_sec,
                     seg.end_sec,
                     seg.frame_detections,
@@ -679,6 +709,7 @@ def run_gif_pipeline(
                     _encode_segment(
                         clip.scene_index,
                         seg_frames,
+                        seg_timestamps,
                         seg_start_sec,
                         seg_end_sec,
                         frame_detections,

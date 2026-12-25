@@ -348,12 +348,16 @@ def test_gif_pipeline_subtitle_special_priority_vs_no_subtitle(tmp_path: Path) -
         video_path,
         config=cfg_special,
         output_dir=tmp_path / "gif_sub_special",
+        burn_subtitle=True,
         max_exports=1,
     )
     assert rep_special.exported_count == 1
     assert rep_special.items[0].end_sec <= 2.15
     assert rep_special.items[0].subtitle is not None
     assert rep_special.items[0].subtitle["semantic"]["is_special"] is True
+    with Image.open(rep_special.items[0].file_path) as loaded_gif:
+        assert loaded_gif.format == "GIF"
+        assert getattr(loaded_gif, "n_frames", 1) >= 4
 
     cfg_no_sub = AppConfig(
         selection=SelectionProfile(subtitle_mode=SubtitleMode.NO_SUBTITLE_PRIORITY),

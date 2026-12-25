@@ -14,6 +14,7 @@ from anime_meme.core.scoring import EmotionCategory, ExpressionScore
 from anime_meme.core.subject import BoundingBox, SubjectDetection
 from anime_meme.core.subtitle import (
     SubtitleCue,
+    SubtitleRenderConfig,
     SubtitleSource,
     SubtitleTrack,
     clean_subtitle_text,
@@ -23,6 +24,8 @@ from anime_meme.core.subtitle import (
     evaluate_subtitle_semantics,
     is_non_dialogue_cue,
     load_external_subtitle,
+    render_subtitle_on_frame,
+    resolve_subtitle_font_path,
 )
 
 
@@ -239,3 +242,42 @@ def test_detect_hard_subtitle_cv_and_mock_ocr() -> None:
     assert ev_ocr.presence.source is SubtitleSource.HARD_OCR
     assert ev_ocr.semantic.text == "什么？！不可能！"
     assert ev_ocr.semantic.is_special is True
+
+
+def test_render_subtitle_on_frame_draws_bottom_text_without_mutating_source(
+    tmp_path: Path,
+) -> None:
+    """验证软字幕渲染仅在底部绘制白字黑边且不修改原数组，支持 RGBA 及非法字体报错。"""
+    src = np.full((360, 480, 3), (90, 110, 130), dtype=np.uint8)
+    src_copy = src.copy()
+
+    rendered = render_subtitle_on_frame(src, "什么？！不可能！这绝对不科学！")
+    # 不修改输入原数组
+    assert np.array_equal(src, src_copy)
+    assert rendered.shape == src.shape
+    # 上半部分画面应完全保持原样
+    assert np.array_equal(rendered[:200, :, :], src[:200, :, :])
+    # 底部区域必须有被渲染的字幕文字（含高亮白色笔画与深色描边）
+    bottom_region = rendered[240:, :, :]
+    assert not np.array_equal(bottom_region, src[240:, :, :])
+    assert int(bottom_region.max()) >= 230
+    assert int(bottom_region.min()) <= 40
+
+    # 空文本原样放行
+    unchanged = render_subtitle_on_frame(src, "   ")
+    assert np.array_equal(unchanged, src)
+
+    # RGBA 图像正常支持
+    rgba = np.full((240, 320, 4), (80, 90, 100, 255), dtype=np.uint8)
+    rendered_rgba = render_subtitle_on_frame(rgba, "好耶！")
+    assert rendered_rgba.shape == rgba.shape
+
+    # 指定不存在的字体路径必须抛出 SubtitleError
+    with pytest.raises(SubtitleError):
+        resolve_subtitle_font_path(tmp_path / "no_such_font.ttf")
+    with pytest.raises(SubtitleError):
+        render_subtitle_on_frame(
+            src,
+            "测试",
+            config=SubtitleRenderConfig(font_path=tmp_path / "no_such_font.ttf"),
+        )

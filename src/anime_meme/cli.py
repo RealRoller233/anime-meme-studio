@@ -264,6 +264,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
     )
     extract_parser.add_argument(
+        "--burn-subtitle",
+        action="store_true",
+        help="将外挂/内嵌软字幕以白字黑边渲染（烧录）到导出图片底部（先裁剪再配字，默认关闭不改原图）",
+    )
+    extract_parser.add_argument(
+        "--subtitle-font",
+        default=None,
+        help="配合 --burn-subtitle 使用的自定义字体文件路径（.ttf/.ttc/.otf，默认自动寻找系统中文字体）",
+    )
+    extract_parser.add_argument(
         "--models-dir",
         default="models",
         help="本地 ONNX 模型目录（默认 models）",
@@ -497,6 +507,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="无软字幕时启用可选 RapidOCR 硬字幕文字识别（需先安装 .[ocr] 可选组）",
     )
     gif_parser.add_argument(
+        "--burn-subtitle",
+        action="store_true",
+        help="将外挂/内嵌软字幕按帧时间戳同步渲染（烧录）到导出动图底部（先裁剪再配字，默认关闭）",
+    )
+    gif_parser.add_argument(
+        "--subtitle-font",
+        default=None,
+        help="配合 --burn-subtitle 使用的自定义字体文件路径（.ttf/.ttc/.otf，默认自动寻找系统中文字体）",
+    )
+    gif_parser.add_argument(
         "--models-dir",
         default="models",
         help="本地 ONNX 模型目录（默认 models）",
@@ -723,6 +743,8 @@ def _handle_extract(args: argparse.Namespace) -> int:
         subtitle_path=args.subtitle,
         detect_hard_subtitle=bool(args.detect_hard_subtitle),
         ocr_detector=ocr_detector,
+        burn_subtitle=bool(args.burn_subtitle),
+        subtitle_font_path=args.subtitle_font,
         max_exports=args.max_export,
         write_manifest=not args.no_manifest,
     )
@@ -849,6 +871,8 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
         subtitle_path=args.subtitle,
         detect_hard_subtitle=bool(args.detect_hard_subtitle),
         ocr_detector=ocr_detector,
+        burn_subtitle=bool(args.burn_subtitle),
+        subtitle_font_path=args.subtitle_font,
         aspect_ratio=args.aspect_ratio,
         crop_padding=args.crop_padding,
         crop_mode=config.export.gif_crop_mode,

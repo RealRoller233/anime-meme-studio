@@ -37,9 +37,12 @@ from anime_meme.core.subject.models import FrameSubjectAnalysis
 from anime_meme.core.subtitle import (
     HardSubtitleOcrProtocol,
     SubtitleEvaluation,
+    SubtitleRenderConfig,
     SubtitleTrack,
     evaluate_subtitle_for_frame,
     load_subtitle_for_video,
+    render_subtitle_on_frame,
+    resolve_subtitle_font_path,
 )
 from anime_meme.core.video.reader import iter_frames_at_timestamps, probe_video
 from anime_meme.core.video.scene_detector import detect_scenes
@@ -90,6 +93,8 @@ def run_mvp_pipeline(
     auto_load_subtitle: bool = True,
     detect_hard_subtitle: bool = False,
     ocr_detector: HardSubtitleOcrProtocol | None = None,
+    burn_subtitle: bool = False,
+    subtitle_font_path: str | Path | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
 ) -> MvpPipelineReport:
@@ -163,6 +168,10 @@ def run_mvp_pipeline(
     subtitle_active = bool(
         resolved_sub_track is not None or detect_hard_subtitle or ocr_detector is not None
     )
+    resolved_render_cfg: SubtitleRenderConfig | None = None
+    if burn_subtitle:
+        font_path = resolve_subtitle_font_path(subtitle_font_path)
+        resolved_render_cfg = SubtitleRenderConfig(font_path=font_path)
 
     # 3 & 4. 第一阶段：低清流式抽帧 + 便宜质检 + 两级粗去重（不缓存原图）
     deduplicator = CoarseDeduplicator.from_selection_profile(effective_config.selection)
@@ -265,6 +274,19 @@ def run_mvp_pipeline(
             png_metadata["crop_box"] = (
                 f"{crop_region.x1},{crop_region.y1},{crop_region.x2},{crop_region.y2}"
             )
+
+        # 先裁剪再烧录软字幕：确保即使 1:1 头像裁剪，台词也完整居中显示在底部不被裁掉
+        if (
+            burn_subtitle
+            and subtitle_eval is not None
+            and subtitle_eval.semantic.text
+        ):
+            img_to_save = render_subtitle_on_frame(
+                img_to_save,  # type: ignore[arg-type]
+                subtitle_eval.semantic.text,
+                config=resolved_render_cfg,
+            )
+            png_metadata["subtitle_burned"] = "true"
 
         saved = save_static_image(
             img_to_save,  # type: ignore[arg-type]

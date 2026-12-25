@@ -513,6 +513,23 @@ def test_mvp_pipeline_subtitle_modes_special_vs_no_subtitle_and_strict(
     assert "不可能" in sub_info["semantic"]["text"]
     with Image.open(rep_special.items[0].file_path) as loaded:
         assert "不可能" in (loaded.info.get("subtitle_text") or "")
+        raw_no_burn = np.asarray(loaded.convert("RGB"))
+
+    # 1b. 开启 burn_subtitle=True -> 外挂字幕应实际烧录到导出 PNG 底部像素上
+    rep_burned = run_mvp_pipeline(
+        video_path,
+        config=cfg_special,
+        output_dir=tmp_path / "sub_burned",
+        burn_subtitle=True,
+        max_exports=1,
+    )
+    assert rep_burned.exported_count == 1
+    with Image.open(rep_burned.items[0].file_path) as loaded_burned:
+        assert loaded_burned.info.get("subtitle_burned") == "true"
+        burned_rgb = np.asarray(loaded_burned.convert("RGB"))
+        # 顶部保持一致，底部像素因烧录字幕发生变化
+        assert np.array_equal(burned_rgb[:160, :, :], raw_no_burn[:160, :, :])
+        assert not np.array_equal(burned_rgb[240:, :, :], raw_no_burn[240:, :, :])
 
     # 2. no_subtitle_priority + max_exports=1 -> 必选干净无字幕帧
     cfg_no_sub = AppConfig(

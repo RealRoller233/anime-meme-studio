@@ -26,6 +26,11 @@ from anime_meme.core.subtitle.models import (
     SubtitleSource,
     SubtitleTrack,
 )
+from anime_meme.core.subtitle.renderer import (
+    SubtitleRenderConfig,
+    render_subtitle_on_frame,
+    resolve_subtitle_font_path,
+)
 
 __all__ = [
     "CALM_DISMISSAL_KEYWORDS",
@@ -35,6 +40,7 @@ __all__ = [
     "SubtitleCue",
     "SubtitleEvaluation",
     "SubtitlePresenceMetrics",
+    "SubtitleRenderConfig",
     "SubtitleSemanticMetrics",
     "SubtitleSource",
     "SubtitleTrack",
@@ -48,4 +54,6 @@ __all__ = [
     "is_non_dialogue_cue",
     "load_external_subtitle",
     "load_subtitle_for_video",
+    "render_subtitle_on_frame",
+    "resolve_subtitle_font_path",
 ]
