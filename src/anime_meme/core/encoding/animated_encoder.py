@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
 from anime_meme.core.exceptions import ConfigError, DependencyError, ExportError
@@ -116,6 +117,45 @@ def _run_ffmpeg_pipe(
         raise ExportError(f"FFmpeg 编码失败 (exit={proc.returncode}): {tail}")
 
 
+def _encode_webp_with_pillow(
+    frames: list[np.ndarray],
+    pix_fmt: str,
+    fps: float,
+    target_path: Path,
+    *,
+    out_width: int,
+    out_height: int,
+    webp_quality: int,
+    loop: int,
+) -> None:
+    """当系统 FFmpeg 未编入 libwebp（如部分 macOS Homebrew 构建）时，回退 Pillow 原生动画 WebP 编码。"""
+    mode = "RGBA" if pix_fmt == "rgba" else "RGB"
+    src_h, src_w = frames[0].shape[:2]
+    need_resize = out_width != src_w or out_height != src_h
+
+    pil_frames: list[Image.Image] = []
+    for frame in frames:
+        img = Image.fromarray(frame, mode=mode)
+        if need_resize:
+            img = img.resize((out_width, out_height), resample=Image.Resampling.LANCZOS)
+        pil_frames.append(img)
+
+    duration_ms = max(1, int(round(1000.0 / max(1.0, fps))))
+    try:
+        pil_frames[0].save(
+            target_path,
+            format="WEBP",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=loop,
+            quality=webp_quality,
+            method=4,
+        )
+    except OSError as exc:
+        raise ExportError(f"Pillow 回退编码 Animated WebP 失败 ({target_path}): {exc}") from exc
+
+
 def _encode_once(
     ffmpeg_bin: str,
     frames: list[np.ndarray],
@@ -196,7 +236,26 @@ def _encode_once(
             str(loop),
             str(target_path),
         ]
-        _run_ffmpeg_pipe(cmd, raw_bytes)
+        try:
+            _run_ffmpeg_pipe(cmd, raw_bytes)
+        except ExportError as exc:
+            err_lower = str(exc).lower()
+            if "unknown encoder" in err_lower or "encoder not found" in err_lower:
+                logger.info(
+                    "系统 FFmpeg 未编入 libwebp 编码器，自动回退至 Pillow 原生 Animated WebP 编码。"
+                )
+                _encode_webp_with_pillow(
+                    frames,
+                    pix_fmt,
+                    fps,
+                    target_path,
+                    out_width=out_width,
+                    out_height=out_height,
+                    webp_quality=webp_quality,
+                    loop=loop,
+                )
+            else:
+                raise
     elif fmt is AnimatedFormat.APNG:
         vf_args = ["-vf", f"scale={out_width}:{out_height}:flags=lanczos"] if scale_prefix else []
         cmd = [

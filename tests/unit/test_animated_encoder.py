@@ -11,8 +11,8 @@ import pytest
 from PIL import Image
 
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
-from anime_meme.core.encoding import encode_animated_frames
-from anime_meme.core.exceptions import ConfigError, DependencyError
+from anime_meme.core.encoding import animated_encoder, encode_animated_frames
+from anime_meme.core.exceptions import ConfigError, DependencyError, ExportError
 
 
 def _make_animation_frames(
@@ -87,6 +87,33 @@ def test_encode_animated_webp_and_apng(tmp_path: Path) -> None:
     with Image.open(apng_res.path) as loaded_apng:
         assert loaded_apng.format == "PNG"
         assert getattr(loaded_apng, "n_frames", 1) >= 2
+
+
+def test_encode_animated_webp_falls_back_to_pillow_when_ffmpeg_lacks_libwebp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模拟 macOS Homebrew FFmpeg 缺少 libwebp 编码器时，自动回退 Pillow 原生 Animated WebP。"""
+    frames = _make_animation_frames(count=6, width=160, height=120)
+
+    def _mock_missing_libwebp(_cmd: list[str], _raw_bytes: bytes) -> None:
+        raise ExportError("FFmpeg 编码失败 (exit=8): Unknown encoder 'libwebp'")
+
+    monkeypatch.setattr(animated_encoder, "_run_ffmpeg_pipe", _mock_missing_libwebp)
+
+    webp_res = encode_animated_frames(
+        frames,
+        tmp_path / "fallback.webp",
+        profile=MediaExportProfile(animated_format=AnimatedFormat.WEBP, gif_fps=10),
+        target_size=(120, 90),
+    )
+    assert webp_res.path.exists()
+    assert webp_res.width == 120
+    assert webp_res.height == 90
+    assert webp_res.file_size_bytes > 0
+    with Image.open(webp_res.path) as loaded:
+        assert loaded.format == "WEBP"
+        assert loaded.size == (120, 90)
+        assert getattr(loaded, "n_frames", 1) == 6
 
 
 def test_encode_animated_size_budget_triggers_graceful_degradation(tmp_path: Path) -> None:
