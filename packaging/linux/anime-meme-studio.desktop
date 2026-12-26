@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Anime Meme Studio
+Name[zh_CN]=动漫表情包工作室
+Comment=Cross-platform AI anime meme generator studio
+Comment[zh_CN]=跨平台 AI 动漫表情包自动生成软件
+Exec=anime-meme-gui
+Terminal=false
+Categories=AudioVideo;Video;Graphics;Qt;
+StartupNotify=true

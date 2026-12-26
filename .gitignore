@@ -18,6 +18,7 @@ build/
 # 本地模型权重、视频样片与导出结果
 models/
 output/
+output*/
 test_*/
 *.mp4
 *.mkv

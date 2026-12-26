@@ -24,7 +24,8 @@ from anime_meme.core.config import (  # noqa: E402
 from anime_meme.core.ffmpeg_utils import set_configured_ffmpeg_path  # noqa: E402
 from anime_meme.core.progress import ProgressEvent, TaskControl  # noqa: E402
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo  # noqa: E402
-from anime_meme.core.user_settings import SETTINGS_PATH_ENV  # noqa: E402
+from anime_meme.core.updater import UpdateCheckResult  # noqa: E402
+from anime_meme.core.user_settings import SETTINGS_PATH_ENV, load_user_settings  # noqa: E402
 from anime_meme.storage import AssetKind, LibraryStore  # noqa: E402
 from anime_meme.ui.main_window import MainWindow  # noqa: E402
 from anime_meme.ui.state import ExtractMode  # noqa: E402
@@ -339,6 +340,29 @@ def test_library_tab_and_custom_ffmpeg_ui_offscreen(
         )
         assert ok_bad is False
         assert "不存在" in msg_bad
+
+        # 验证第 4 标签页「帮助与关于」：自动检查更新开关持久化与新版本结果展示
+        help_tab = window.help_tab
+        assert window._tabs.count() == 4
+        assert help_tab._auto_update_cb.isChecked() is False
+        help_tab._auto_update_cb.setChecked(True)
+        assert load_user_settings().auto_check_updates is True
+        help_tab.apply_update_result(
+            UpdateCheckResult(
+                status="update_available",
+                current_version="0.1.0",
+                latest_version="0.2.0",
+                release_name="v0.2.0",
+                release_url="https://github.com/RealRoller233/anime-meme-studio/releases/tag/v0.2.0",
+                release_notes="修复并优化性能",
+                published_at="2026-12-27",
+                asset_names=("anime-meme-studio-0.2.0-windows-x64-portable.zip",),
+                message="发现新版本 v0.2.0",
+            ),
+            silent=True,
+        )
+        assert help_tab._release_notes_box.isHidden() is False
+        assert "v0.2.0" in help_tab._release_notes_box.toPlainText()
     finally:
         set_configured_ffmpeg_path(None)
         window.close()

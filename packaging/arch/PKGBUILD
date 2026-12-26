@@ -1,0 +1,61 @@
+# Maintainer: RealRoller233 <https://github.com/RealRoller233/anime-meme-studio>
+# Arch Linux 标准 PKGBUILD（GPL-3.0-or-later）
+#
+# 本地构建与安装方式（在 Release 源码包或克隆仓库中使用）：
+#   cd packaging/arch
+#   updpkgsums   # 发布正式 tag 后更新 sha256sums
+#   makepkg -si
+#
+# 说明：
+# - python-scenedetect 与 python-pysubs2 可通过 AUR 安装（如 paru/yay -S python-scenedetect python-pysubs2），
+#   或在打包前按 Arch 官方依赖环境准备；
+# - 开源 AI 模型不随包内嵌，首次打开软件后在「环境与模型管理」页按需下载。
+
+pkgname=anime-meme-studio
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform AI anime meme generator studio (static images, dynamic GIFs, subtitles & character clustering)"
+arch=('any')
+url="https://github.com/RealRoller233/anime-meme-studio"
+license=('GPL-3.0-or-later')
+depends=(
+  'ffmpeg'
+  'python>=3.10'
+  'python-av'
+  'python-huggingface-hub'
+  'python-numpy'
+  'python-onnxruntime'
+  'python-opencv'
+  'python-pillow'
+  'python-pysubs2'
+  'python-scenedetect'
+  'python-yaml'
+  'pyside6'
+)
+makedepends=(
+  'python-build'
+  'python-installer'
+  'python-setuptools'
+  'python-wheel'
+)
+optdepends=(
+  'python-onnxruntime-opt-cuda: NVIDIA CUDA GPU acceleration for ONNX inference'
+  'wqy-zenhei: Chinese CJK font for subtitle burning'
+  'noto-fonts-cjk: Noto CJK font for subtitle burning'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  python -m build --wheel --no-isolation
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  python -m installer --destdir="${pkgdir}" dist/*.whl
+  install -Dm644 packaging/linux/anime-meme-studio.desktop \
+    "${pkgdir}/usr/share/applications/anime-meme-studio.desktop"
+  install -Dm644 LICENSE \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

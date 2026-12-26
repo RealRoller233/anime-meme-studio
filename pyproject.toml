@@ -7,6 +7,7 @@ name = "anime-meme-studio"
 version = "0.1.0"
 description = "Cross-platform AI anime meme generator studio"
 readme = "README.md"
+license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
 dependencies = [
     "Pillow>=11.2",
@@ -39,6 +40,12 @@ gui = [
 [project.scripts]
 anime-meme = "anime_meme.cli:main"
 anime-meme-gui = "anime_meme.ui.app:main"
+
+[project.urls]
+Homepage = "https://github.com/RealRoller233/anime-meme-studio"
+Repository = "https://github.com/RealRoller233/anime-meme-studio"
+Issues = "https://github.com/RealRoller233/anime-meme-studio/issues"
+Releases = "https://github.com/RealRoller233/anime-meme-studio/releases"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
