@@ -84,6 +84,7 @@ class LibraryWorkbenchTab(QWidget):
         self._thumb_cache: dict[tuple[str, int], QIcon] = {}
         self._assets_by_id: dict[int, AssetRecord] = {}
         self._characters: list[CharacterRecord] = []
+        self._character_preview_assets: dict[str, AssetRecord] = {}
         self._selected_char_id: str | None = None
         self._merge_mode: bool = False
         self._merge_checked_ids: set[str] = set()
@@ -601,6 +602,7 @@ class LibraryWorkbenchTab(QWidget):
         self._char_filter_combo.clear()
         self._char_filter_combo.addItem("全部角色", "")
         self._characters = list(snapshot.characters)
+        self._character_preview_assets = dict(snapshot.character_preview_assets)
         valid_cids = {ch.character_id for ch in self._characters}
         self._merge_checked_ids.intersection_update(valid_cids)
         self._char_list.clear()
@@ -1158,6 +1160,30 @@ class LibraryWorkbenchTab(QWidget):
             self._merge_anchor_row = row
 
         self._update_merge_bar_state()
+
+        # 合并模式下点击角色时，同步在右侧预览该聚类的第一个 GIF（无 GIF 则回退首张静图）
+        clicked_item = self._char_list.item(row)
+        clicked_cid = (
+            str(clicked_item.data(Qt.ItemDataRole.UserRole) or "")
+            if clicked_item is not None
+            else ""
+        )
+        if clicked_cid:
+            self._preview_character_cluster(clicked_cid)
+
+    def _preview_character_cluster(self, character_id: str) -> None:
+        """在右侧预览区展示指定聚类的第一个 GIF（若该聚类仅含静态图则回退第一张静态图）。"""
+        preview_asset = self._character_preview_assets.get(character_id)
+        if preview_asset is not None:
+            self._render_preview_for_asset(preview_asset)
+            return
+        self._stop_preview_movie()
+        self._preview_source_path = None
+        self._preview_label.setPixmap(QPixmap())
+        self._preview_label.setText(f"聚类 {character_id} 暂无可预览的本地素材文件")
+        self._detail_box.setPlainText(f"角色分组 {character_id} 下当前没有找到本地素材文件。")
+        self._open_file_dir_btn.setEnabled(False)
+        self._restore_orig_preview_btn.setEnabled(False)
 
     def confirm_merge_checked_characters(
         self, target_character_id: str | None = None

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from anime_meme.core.anime_ai import CcipOnnxExtractor, ModelManager
@@ -86,6 +86,7 @@ class LibrarySnapshot:
     assets: tuple[AssetRecord, ...]
     characters: tuple[CharacterRecord, ...]
     character_sample_files: dict[str, Path]
+    character_preview_assets: dict[str, AssetRecord] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -141,17 +142,21 @@ class ReprocessResult:
     detail_text: str
 
 
-def _pick_character_samples(store: LibraryStore, characters: list[CharacterRecord]) -> dict[str, Path]:
-    """为每位角色挑选 1 张代表性预览图路径（优先正脸清晰度高的现存文件）。"""
+def _pick_character_samples_and_previews(
+    store: LibraryStore,
+    characters: list[CharacterRecord],
+) -> tuple[dict[str, Path], dict[str, AssetRecord]]:
+    """为每位角色挑选代表头像路径与合并预览素材（合并预览优先该聚类第一个 GIF，无 GIF 则回退首张静图）。"""
     samples: dict[str, Path] = {}
+    previews: dict[str, AssetRecord] = {}
     for ch in characters:
         rows = store.query_assets(
-            AssetQuery(character_query=ch.character_id, include_deleted=False, limit=30)
+            AssetQuery(character_query=ch.character_id, include_deleted=False, limit=50)
         )
         existing = [r for r in rows if r.file_path.exists()]
         if not existing:
             continue
-        best = max(
+        best_avatar = max(
             existing,
             key=lambda a: (
                 1 if a.kind is AssetKind.IMAGE else 0,
@@ -160,8 +165,11 @@ def _pick_character_samples(store: LibraryStore, characters: list[CharacterRecor
                 a.width * a.height,
             ),
         )
-        samples[ch.character_id] = best.file_path
-    return samples
+        samples[ch.character_id] = best_avatar.file_path
+
+        first_gif = next((r for r in existing if r.kind is AssetKind.GIF), None)
+        previews[ch.character_id] = first_gif if first_gif is not None else existing[0]
+    return (samples, previews)
 
 
 def load_library_snapshot(
@@ -175,13 +183,14 @@ def load_library_snapshot(
         stats = store.get_stats()
         assets = store.query_assets(query)
         characters = store.list_characters()
-        samples = _pick_character_samples(store, characters)
+        samples, previews = _pick_character_samples_and_previews(store, characters)
     return LibrarySnapshot(
         db_path=resolved_db,
         stats=stats,
         assets=tuple(assets),
         characters=tuple(characters),
         character_sample_files=samples,
+        character_preview_assets=previews,
     )
 
 

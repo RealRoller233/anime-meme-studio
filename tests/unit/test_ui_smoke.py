@@ -264,14 +264,20 @@ def test_library_tab_and_custom_ffmpeg_ui_offscreen(
         assert lib._merge_bar.isHidden() is False
         assert lib._confirm_merge_btn.isEnabled() is False
 
-        # 单击第 0 行自动勾选；Shift+单击第 2 行自动把 0..2 三位全部勾选
+        # 单击第 0 行（char_a）自动勾选并预览静图；Shift+单击第 1 行（char_c）自动预览其第一个 GIF；再 Shift+单击第 2 行（char_b）全勾 3 位
         lib.handle_merge_row_click(0, shift_held=False)
         assert len(lib._merge_checked_ids) == 1
         assert lib._confirm_merge_btn.isEnabled() is False
+        assert lib._preview_source_path == img_path.resolve()
+
+        lib.handle_merge_row_click(1, shift_held=True)
+        assert len(lib._merge_checked_ids) == 2
+        assert lib._confirm_merge_btn.isEnabled() is True
+        # char_c 下有 clip_01.gif，右侧预览应立即切到该聚类的第一个 GIF
+        assert lib._preview_source_path == gif_path.resolve()
 
         lib.handle_merge_row_click(2, shift_held=True)
         assert len(lib._merge_checked_ids) == 3
-        assert lib._confirm_merge_btn.isEnabled() is True
 
         # 确认合并后：仅剩 1 位目标角色、2 条素材均归于该角色、且自动退出选择模式
         merged_cnt, migrated_cnt = lib.confirm_merge_checked_characters("char_a")
