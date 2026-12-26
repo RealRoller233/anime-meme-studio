@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 
 # 无头测试环境强制使用 Qt offscreen 平台插件，避免依赖物理显示器
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+QtCore = pytest.importorskip("PySide6.QtCore")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
 from anime_meme.core.anime_ai import BUILTIN_MODELS  # noqa: E402
@@ -17,7 +21,10 @@ from anime_meme.core.config import (  # noqa: E402
     SubjectCategory,
     SubtitleMode,
 )
+from anime_meme.core.ffmpeg_utils import set_configured_ffmpeg_path  # noqa: E402
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo  # noqa: E402
+from anime_meme.core.user_settings import SETTINGS_PATH_ENV  # noqa: E402
+from anime_meme.storage import AssetKind, LibraryStore  # noqa: E402
 from anime_meme.ui.main_window import MainWindow  # noqa: E402
 from anime_meme.ui.state import ExtractMode  # noqa: E402
 
@@ -121,8 +128,177 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._cb_scenery.isChecked() is True
         assert tab.build_task_spec().subjects == (SubjectCategory.ALL,)
 
-        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型
+        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型，且包含自定义 FFmpeg 路径设置
         assert window.models_tab._table.rowCount() == len(BUILTIN_MODELS)
+        assert window.library_tab is not None
     finally:
+        window.close()
+        app.processEvents()
+
+
+def test_library_tab_and_custom_ffmpeg_ui_offscreen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Phase 5B 素材库浏览、动静切换预览、角色筛选、秒级重裁规格与自定义 FFmpeg 设置栏。"""
+    settings_file = tmp_path / "ui_settings.json"
+    monkeypatch.setenv(SETTINGS_PATH_ENV, str(settings_file))
+    set_configured_ffmpeg_path(None)
+
+    # 准备 1 张静态 PNG、1 张双帧 GIF 与对应 SQLite 素材库
+    img_path = tmp_path / "shot_01.png"
+    Image.fromarray(np.full((80, 120, 3), (200, 220, 240), dtype=np.uint8)).save(img_path)
+    gif_path = tmp_path / "clip_01.gif"
+    f1 = Image.fromarray(np.full((80, 120, 3), (180, 210, 230), dtype=np.uint8))
+    f2 = Image.fromarray(np.full((80, 120, 3), (230, 200, 190), dtype=np.uint8))
+    f1.save(gif_path, save_all=True, append_images=[f2], duration=120, loop=0)
+
+    db_path = tmp_path / "ui_lib.db"
+    with LibraryStore(db_path) as store:
+        store.import_manifest_dict(
+            {
+                "source_video": str(tmp_path / "demo.mkv"),
+                "video": {"width": 120, "height": 80, "fps": 24.0, "duration_sec": 10.0},
+                "items": [
+                    {
+                        "file_name": img_path.name,
+                        "file_path": str(img_path),
+                        "format": "png",
+                        "width": 120,
+                        "height": 80,
+                        "file_size_bytes": img_path.stat().st_size,
+                        "scene_index": 0,
+                        "frame_index": 10,
+                        "timestamp_sec": 1.0,
+                        "subject": {
+                            "primary_subject": "human",
+                            "matched_subjects": ["human"],
+                            "has_front_face": True,
+                            "front_face_score": 0.9,
+                        },
+                        "expression": {"intensity": 0.2, "primary_emotion": "calm"},
+                        "subtitle": {
+                            "presence": {"has_subtitle": True},
+                            "semantic": {"text": "好困啊"},
+                            "combined_score": 0.8,
+                        },
+                    }
+                ],
+            }
+        )
+        store.import_manifest_dict(
+            {
+                "source_video": str(tmp_path / "demo.mkv"),
+                "video": {"width": 120, "height": 80, "fps": 24.0, "duration_sec": 10.0},
+                "items": [
+                    {
+                        "file_name": gif_path.name,
+                        "file_path": str(gif_path),
+                        "format": "gif",
+                        "width": 120,
+                        "height": 80,
+                        "file_size_bytes": gif_path.stat().st_size,
+                        "scene_index": 1,
+                        "start_sec": 2.0,
+                        "end_sec": 3.5,
+                        "duration_sec": 1.5,
+                        "fps": 12.0,
+                        "frame_count": 2,
+                        "subject": {
+                            "primary_subject": "human",
+                            "matched_subjects": ["human"],
+                        },
+                    }
+                ],
+            }
+        )
+        store.upsert_character("char_001", "坂本博士")
+        for rec in store.query_assets():
+            if rec.kind is AssetKind.IMAGE:
+                store.assign_asset_character(rec.asset_id, "char_001")
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = MainWindow()
+    try:
+        lib = window.library_tab
+        lib.set_db_path(str(db_path), auto_refresh=True)
+
+        # 应加载全部 2 条素材与 1 位角色
+        assert lib._grid.count() == 2
+        assert lib._char_list.count() == 1
+        assert "坂本博士" in lib._detail_box.toPlainText()
+
+        # 选中第 2 条动图，应自动切换秒级重裁面板为动图模式并启动 QMovie 预览
+        lib._grid.setCurrentRow(1)
+        assert lib._reproc_gif_widget.isHidden() is False
+        assert lib._reproc_static_widget.isHidden() is True
+        reproc_spec = lib.build_reprocess_spec()
+        assert reproc_spec.gif_fps == 12
+
+        # 点击角色列表中「坂本博士」后，网格应自动过滤为 1 条静图，且角色列表仍保持选中高亮不丢失
+        lib._on_character_item_clicked(lib._char_list.item(0))
+        assert lib._grid.count() == 1
+        assert lib._reproc_static_widget.isHidden() is False
+        assert lib._selected_character_id() == "char_001"
+        assert lib._char_list.currentItem() is not None
+        assert lib._char_list.currentItem().data(QtCore.Qt.ItemDataRole.UserRole) == "char_001"
+
+        # 删除不准确的角色分组后，自动恢复查看全部 2 条素材且原图文件仍在
+        unassigned = lib.delete_character_by_id("char_001")
+        assert unassigned == 1
+        assert lib._char_list.count() == 0
+        assert lib._grid.count() == 2
+        assert img_path.exists()
+
+        # 验证「合并聚类」选择模式：单击勾选第 1 位 + Shift 连选第 3 位自动全勾 3 位并一次确认合并
+        with LibraryStore(db_path) as store:
+            store.upsert_character("char_a", "聚类A")
+            store.upsert_character("char_b", "聚类B")
+            store.upsert_character("char_c", "聚类C")
+            rows = store.query_assets()
+            store.assign_asset_character(rows[0].asset_id, "char_a")
+            store.assign_asset_character(rows[1].asset_id, "char_c")
+        lib.refresh_library()
+        assert lib._char_list.count() == 3
+
+        assert lib.enter_merge_mode() is True
+        assert lib._merge_bar.isHidden() is False
+        assert lib._confirm_merge_btn.isEnabled() is False
+
+        # 单击第 0 行（char_a）自动勾选并预览静图；Shift+单击第 1 行（char_c）自动预览其第一个 GIF；再 Shift+单击第 2 行（char_b）全勾 3 位
+        lib.handle_merge_row_click(0, shift_held=False)
+        assert len(lib._merge_checked_ids) == 1
+        assert lib._confirm_merge_btn.isEnabled() is False
+        assert lib._preview_source_path == img_path.resolve()
+
+        lib.handle_merge_row_click(1, shift_held=True)
+        assert len(lib._merge_checked_ids) == 2
+        assert lib._confirm_merge_btn.isEnabled() is True
+        # char_c 下有 clip_01.gif，右侧预览应立即切到该聚类的第一个 GIF
+        assert lib._preview_source_path == gif_path.resolve()
+
+        lib.handle_merge_row_click(2, shift_held=True)
+        assert len(lib._merge_checked_ids) == 3
+
+        # 确认合并后：仅剩 1 位目标角色、2 条素材均归于该角色、且自动退出选择模式
+        merged_cnt, migrated_cnt = lib.confirm_merge_checked_characters("char_a")
+        assert merged_cnt == 2
+        assert migrated_cnt == 1
+        assert lib._merge_mode is False
+        assert lib._merge_bar.isHidden() is True
+        assert lib._char_list.count() == 1
+        assert lib._selected_character_id() == "char_a"
+
+        # 重置筛选保持 2 条
+        lib.reset_filters()
+        assert lib._grid.count() == 2
+
+        # 验证环境页自定义 FFmpeg 路径栏：无效路径拦截 + 空路径恢复自动探测
+        ok_bad, msg_bad = window.models_tab.apply_ffmpeg_path(
+            str(tmp_path / "missing_ffmpeg.exe"), persist=True
+        )
+        assert ok_bad is False
+        assert "不存在" in msg_bad
+    finally:
+        set_configured_ffmpeg_path(None)
         window.close()
         app.processEvents()

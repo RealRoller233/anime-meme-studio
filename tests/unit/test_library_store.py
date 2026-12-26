@@ -211,6 +211,35 @@ def test_library_store_character_rename_merge_and_search(tmp_path: Path) -> None
         with pytest.raises(ConfigError):
             store.merge_characters("char_001", "char_001")
 
+        # 批量移出单条素材归属、删除单个角色与清空全部角色分组均不删除素材本身
+        assert store.unassign_assets_character([all_assets[0].asset_id]) == 1
+        assert store.list_characters()[0].asset_count == 1
+
+        unassigned = store.delete_character("char_001")
+        assert unassigned == 1
+        assert store.list_characters() == []
+        assert len(store.query_assets()) == 3
+
+        store.upsert_character("char_010", "角色 X")
+        store.upsert_character("char_011", "角色 Y")
+        store.upsert_character("char_012", "角色 Z")
+        store.assign_asset_character(all_assets[0].asset_id, "char_010")
+        store.assign_asset_character(all_assets[1].asset_id, "char_011")
+        store.assign_asset_character(all_assets[2].asset_id, "char_012")
+        merged_chars, migrated = store.merge_characters_batch(
+            ["char_011", "char_012"], "char_010"
+        )
+        assert merged_chars == 2
+        assert migrated == 2
+        assert len(store.list_characters()) == 1
+        assert store.list_characters()[0].asset_count == 3
+
+        deleted_chars, cleared_assets = store.clear_characters()
+        assert deleted_chars == 1
+        assert cleared_assets == 3
+        assert store.list_characters() == []
+        assert len(store.query_assets()) == 3
+
 
 def test_library_store_soft_delete_restore_and_export(tmp_path: Path) -> None:
     """验证批量软删除、恢复与精选复制导出。"""

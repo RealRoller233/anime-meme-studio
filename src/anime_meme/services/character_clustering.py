@@ -334,6 +334,7 @@ def match_library_character_by_reference(
     character_id: str | None = None,
     threshold: float | None = None,
     video_name_contains: str | None = None,
+    replace_existing: bool = False,
 ) -> ReferenceMatchReport:
     """给定 1 张角色参考图与角色名字，用 CCIP 将素材库内所有同角色素材一键归类命名。"""
     ref_path = Path(reference_image_path)
@@ -382,6 +383,18 @@ def match_library_character_by_reference(
         resolved_cid = f"char_{_next_character_seq(store):03d}"
 
     store.upsert_character(resolved_cid, clean_name)
+
+    if replace_existing:
+        old_members = store.query_assets(
+            AssetQuery(
+                character_query=resolved_cid,
+                video_name_contains=video_name_contains,
+                include_deleted=True,
+                limit=10000,
+            )
+        )
+        if old_members:
+            store.unassign_assets_character([a.asset_id for a in old_members])
 
     if not candidates:
         return ReferenceMatchReport(

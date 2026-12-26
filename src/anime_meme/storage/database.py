@@ -701,6 +701,94 @@ class LibraryStore:
             )
         return migrated
 
+    def merge_characters_batch(
+        self,
+        source_character_ids: Sequence[str],
+        target_character_id: str,
+    ) -> tuple[int, int]:
+        """在单次事务中将多个源角色一次性合并入目标角色。
+
+        Args:
+            source_character_ids: 待合并掉的源角色 ID 序列（自动去重并忽略与目标相同的项）。
+            target_character_id: 合并后保留的目标角色 ID。
+
+        Returns:
+            tuple[int, int]: ``(合并删除的源角色数量, 迁移的素材总条数)``。
+        """
+        _ = self._get_character_required(target_character_id)
+        sources: list[str] = []
+        for cid in source_character_ids:
+            clean = cid.strip()
+            if clean and clean != target_character_id and clean not in sources:
+                _ = self._get_character_required(clean)
+                sources.append(clean)
+        if not sources:
+            raise ConfigError("请至少选择 1 个不同于目标角色的源角色进行合并")
+
+        now = _utc_now_iso()
+        placeholders = ",".join("?" for _ in sources)
+        with self._conn:
+            cur_assets = self._conn.execute(
+                f"UPDATE assets SET character_id = ?, updated_at = ? "
+                f"WHERE character_id IN ({placeholders})",
+                [target_character_id, now, *sources],
+            )
+            migrated = int(cur_assets.rowcount)
+            cur_chars = self._conn.execute(
+                f"DELETE FROM characters WHERE character_id IN ({placeholders})",
+                sources,
+            )
+            merged_char_count = int(cur_chars.rowcount)
+        return (merged_char_count, migrated)
+
+    def delete_character(self, character_id: str) -> int:
+        """删除指定角色分组并解除其名下素材的角色绑定（绝不删除素材本身），返回解绑条数。"""
+        _ = self._get_character_required(character_id)
+        now = _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE assets SET character_id = NULL, updated_at = ? WHERE character_id = ?",
+                (now, character_id),
+            )
+            unassigned = int(cur.rowcount)
+            self._conn.execute(
+                "DELETE FROM characters WHERE character_id = ?",
+                (character_id,),
+            )
+        return unassigned
+
+    def clear_characters(self) -> tuple[int, int]:
+        """清空全部角色分组并解除所有素材的角色绑定（绝不删除素材本身）。
+
+        Returns:
+            tuple[int, int]: ``(删除的角色分组数, 解绑的素材条数)``。
+        """
+        now = _utc_now_iso()
+        with self._conn:
+            cur_assets = self._conn.execute(
+                "UPDATE assets SET character_id = NULL, updated_at = ? WHERE character_id IS NOT NULL",
+                (now,),
+            )
+            unassigned = int(cur_assets.rowcount)
+            cur_chars = self._conn.execute("DELETE FROM characters")
+            deleted_chars = int(cur_chars.rowcount)
+        return (deleted_chars, unassigned)
+
+    def unassign_assets_character(self, asset_ids: Sequence[int]) -> int:
+        """批量解除指定素材的角色归属（恢复为未归类），返回受影响条数。"""
+        ids = [int(i) for i in asset_ids]
+        if not ids:
+            return 0
+        now = _utc_now_iso()
+        placeholders = ",".join("?" for _ in ids)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE assets SET character_id = NULL, updated_at = ? "
+                f"WHERE asset_id IN ({placeholders}) AND character_id IS NOT NULL",
+                [now, *ids],
+            )
+            return int(cur.rowcount)
+
     # ------------------------------------------------------------------
     # 软删除、恢复、精选导出与统计
     # ------------------------------------------------------------------
