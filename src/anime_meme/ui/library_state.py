@@ -382,6 +382,7 @@ def run_library_reference_match(
     models_dir: str | Path = "models",
     device_preference: DevicePreference = DevicePreference.AUTO,
     threshold: float | None = None,
+    replace_existing: bool = True,
 ) -> ReferenceMatchReport:
     """在后台线程加载本地 CCIP 模型并按单张参考图一键定向认人。"""
     manager = ModelManager(models_dir=models_dir)
@@ -396,4 +397,5 @@ def run_library_reference_match(
             reference_image_path,
             character_name,
             threshold=threshold,
+            replace_existing=replace_existing,
         )

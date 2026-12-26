@@ -83,6 +83,7 @@ class LibraryWorkbenchTab(QWidget):
         self._thumb_cache: dict[tuple[str, int], QIcon] = {}
         self._assets_by_id: dict[int, AssetRecord] = {}
         self._characters: list[CharacterRecord] = []
+        self._selected_char_id: str | None = None
         self._syncing_filters = False
 
         self._build_ui(default_db_path)
@@ -387,6 +388,7 @@ class LibraryWorkbenchTab(QWidget):
 
         self._char_list = QListWidget()
         self._char_list.setIconSize(QSize(44, 44))
+        self._char_list.currentItemChanged.connect(self._on_character_current_changed)
         self._char_list.itemClicked.connect(self._on_character_item_clicked)
         layout.addWidget(self._char_list, stretch=1)
 
@@ -413,6 +415,23 @@ class LibraryWorkbenchTab(QWidget):
         self._show_all_chars_btn.clicked.connect(self._clear_character_filter)
         btn_row2.addWidget(self._show_all_chars_btn)
         layout.addLayout(btn_row2)
+
+        btn_row3 = QHBoxLayout()
+        self._delete_char_btn = QPushButton("删除选中角色")
+        self._delete_char_btn.setToolTip("仅删除该角色分组并解除归属，不会删除任何表情包原图/动图")
+        self._delete_char_btn.clicked.connect(self._on_delete_character)
+        btn_row3.addWidget(self._delete_char_btn)
+
+        self._unassign_assets_btn = QPushButton("移出选中素材")
+        self._unassign_assets_btn.setToolTip("将左侧网格中选中的误分素材从当前角色移出（变回未归类）")
+        self._unassign_assets_btn.clicked.connect(self._on_unassign_selected_assets)
+        btn_row3.addWidget(self._unassign_assets_btn)
+
+        self._clear_chars_btn = QPushButton("清空全部分组")
+        self._clear_chars_btn.setToolTip("清空所有自动聚类角色分组，便于改用参考图重新定向认人（不删原图）")
+        self._clear_chars_btn.clicked.connect(self._on_clear_all_characters)
+        btn_row3.addWidget(self._clear_chars_btn)
+        layout.addLayout(btn_row3)
         return panel
 
     # ------------------------------------------------------------------
@@ -549,15 +568,18 @@ class LibraryWorkbenchTab(QWidget):
             f"动图 {st.active_gif_count} 个 | 角色 {st.character_count} 位 | 回收站 {st.deleted_count} 条"
         )
 
-        # 同步角色下拉与角色面板（保持当前角色筛选选中状态）
-        prev_char_id = str(self._char_filter_combo.currentData() or "")
+        # 同步角色下拉与角色面板（保持当前筛选与列表选中高亮，避免单击后被 refresh 清掉选中态）
+        prev_filter_char_id = str(self._char_filter_combo.currentData() or "")
+        prev_selected_char_id = self._selected_character_id()
         self._char_filter_combo.blockSignals(True)
+        self._char_list.blockSignals(True)
         self._char_filter_combo.clear()
         self._char_filter_combo.addItem("全部角色", "")
         self._characters = list(snapshot.characters)
         self._char_list.clear()
 
-        for ch in snapshot.characters:
+        restored_char_row = -1
+        for row_idx, ch in enumerate(snapshot.characters):
             label = f"{ch.display_name} ({ch.character_id}) [{ch.asset_count}]"
             self._char_filter_combo.addItem(label, ch.character_id)
 
@@ -567,9 +589,17 @@ class LibraryWorkbenchTab(QWidget):
             if sample is not None:
                 c_item.setIcon(self._make_thumbnail_icon(sample, QSize(44, 44)))
             self._char_list.addItem(c_item)
+            if prev_selected_char_id and ch.character_id == prev_selected_char_id:
+                restored_char_row = row_idx
 
-        restored_idx = self._char_filter_combo.findData(prev_char_id)
+        restored_idx = self._char_filter_combo.findData(prev_filter_char_id)
         self._char_filter_combo.setCurrentIndex(restored_idx if restored_idx >= 0 else 0)
+        if restored_char_row >= 0:
+            self._char_list.setCurrentRow(restored_char_row)
+            self._selected_char_id = prev_selected_char_id
+        else:
+            self._selected_char_id = None
+        self._char_list.blockSignals(False)
         self._char_filter_combo.blockSignals(False)
 
         # 填充左侧缩略图网格
@@ -836,19 +866,36 @@ class LibraryWorkbenchTab(QWidget):
 
     def _selected_character_id(self) -> str | None:
         item = self._char_list.currentItem()
-        if item is None:
-            return None
-        val = item.data(Qt.ItemDataRole.UserRole)
-        return str(val) if val else None
+        if item is not None:
+            val = item.data(Qt.ItemDataRole.UserRole)
+            if val:
+                return str(val)
+        return self._selected_char_id
+
+    def _on_character_current_changed(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        if current is None:
+            self._selected_char_id = None
+            return
+        val = current.data(Qt.ItemDataRole.UserRole)
+        self._selected_char_id = str(val) if val else None
 
     def _on_character_item_clicked(self, item: QListWidgetItem) -> None:
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        self._selected_char_id = cid or None
+        self._char_list.setCurrentItem(item)
         idx = self._char_filter_combo.findData(cid)
         if idx >= 0:
             self._char_filter_combo.setCurrentIndex(idx)
             self.refresh_library()
 
     def _clear_character_filter(self) -> None:
+        self._selected_char_id = None
+        self._char_list.clearSelection()
+        self._char_list.setCurrentRow(-1)
         self._char_filter_combo.setCurrentIndex(0)
         self.refresh_library()
 
@@ -904,7 +951,7 @@ class LibraryWorkbenchTab(QWidget):
         char_name, ok = QInputDialog.getText(
             self,
             "参考图定向认人",
-            "请输入该角色的显示名称（如：东云名乃）：",
+            "请输入该角色的显示名称（如：东云名乃；输入已有角色名将按参考图重新精准匹配）：",
         )
         if not ok or not char_name.strip():
             return
@@ -917,6 +964,7 @@ class LibraryWorkbenchTab(QWidget):
             char_name.strip(),
             models_dir=self._models_dir,
             device_preference=DevicePreference.AUTO,
+            replace_existing=True,
             parent=self,
         )
         worker.succeeded.connect(self._on_match_ref_succeeded)
@@ -962,19 +1010,33 @@ class LibraryWorkbenchTab(QWidget):
         self.refresh_library()
 
     def _on_merge_character(self) -> None:
-        src_cid = self._selected_character_id()
-        if not src_cid:
-            QMessageBox.information(self, "提示", "请先在角色列表中选中需要被合并的源角色。")
-            return
-        targets = [c for c in self._characters if c.character_id != src_cid]
-        if not targets:
+        if len(self._characters) < 2:
             QMessageBox.information(self, "提示", "当前不足 2 位角色，无需合并。")
             return
-        labels = [f"{c.display_name} ({c.character_id})" for c in targets]
+        src_cid = self._selected_character_id()
+        if not src_cid:
+            # 未预先单击选中时，允许直接在弹窗里选择源角色，避免卡壳
+            src_labels = [f"{c.display_name} ({c.character_id}) [{c.asset_count}]" for c in self._characters]
+            chosen_src, ok_src = QInputDialog.getItem(
+                self,
+                "选择要被合并的源角色",
+                "请选择要被合并掉的源角色（其名下素材将迁移到目标角色）：",
+                src_labels,
+                0,
+                False,
+            )
+            if not ok_src or not chosen_src:
+                return
+            src_cid = self._characters[src_labels.index(chosen_src)].character_id
+
+        src_obj = next((c for c in self._characters if c.character_id == src_cid), None)
+        src_desc = f"{src_obj.display_name} ({src_cid})" if src_obj is not None else src_cid
+        targets = [c for c in self._characters if c.character_id != src_cid]
+        labels = [f"{c.display_name} ({c.character_id}) [{c.asset_count}]" for c in targets]
         chosen, ok = QInputDialog.getItem(
             self,
             "合并重复角色",
-            f"将 {src_cid} 下的全部素材合并入目标角色：",
+            f"将「{src_desc}」下的全部素材合并入目标角色：",
             labels,
             0,
             False,
@@ -988,9 +1050,96 @@ class LibraryWorkbenchTab(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "合并失败", str(exc))
             return
+        self._selected_char_id = target_cid
+        if str(self._char_filter_combo.currentData() or "") == src_cid:
+            idx = self._char_filter_combo.findData(target_cid)
+            self._char_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._status_label.setText(
             f"已将 {src_cid} 合并入 {target_cid}（迁移 {migrated} 条素材）。"
         )
+        self.refresh_library()
+
+    def delete_character_by_id(self, character_id: str) -> int:
+        """删除指定角色分组并刷新界面（供按钮与测试共用，绝不删除表情包文件）。"""
+        with LibraryStore(self._db_edit.text().strip()) as store:
+            unassigned = store.delete_character(character_id)
+        if self._selected_char_id == character_id:
+            self._selected_char_id = None
+        if str(self._char_filter_combo.currentData() or "") == character_id:
+            self._char_filter_combo.setCurrentIndex(0)
+        self._status_label.setText(
+            f"已删除角色分组 {character_id}（{unassigned} 条素材已恢复为未归类，原图未删除）。"
+        )
+        self.refresh_library()
+        return unassigned
+
+    def _on_delete_character(self) -> None:
+        cid = self._selected_character_id()
+        if not cid:
+            QMessageBox.information(self, "提示", "请先在角色列表中单击选中需要删除的角色。")
+            return
+        current = next((c for c in self._characters if c.character_id == cid), None)
+        label = f"{current.display_name} ({cid})" if current is not None else cid
+        reply = QMessageBox.question(
+            self,
+            "删除角色分组",
+            f"确定删除角色分组「{label}」吗？\n\n"
+            "说明：仅删除角色分组标签，该角色下的所有表情包图片与动图会恢复为「未归类」，绝不会删除磁盘文件；"
+            "删除后可直接使用「参考图定向认人...」重新精准识别。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.delete_character_by_id(cid)
+        except Exception as exc:
+            QMessageBox.critical(self, "删除角色失败", str(exc))
+
+    def clear_all_characters(self) -> tuple[int, int]:
+        """清空全部角色分组并刷新界面（供按钮与测试共用，绝不删除表情包文件）。"""
+        with LibraryStore(self._db_edit.text().strip()) as store:
+            deleted_chars, unassigned = store.clear_characters()
+        self._selected_char_id = None
+        self._char_filter_combo.setCurrentIndex(0)
+        self._status_label.setText(
+            f"已清空 {deleted_chars} 个角色分组（{unassigned} 条素材已恢复未归类，原图未删除）。"
+        )
+        self.refresh_library()
+        return (deleted_chars, unassigned)
+
+    def _on_clear_all_characters(self) -> None:
+        if not self._characters:
+            QMessageBox.information(self, "提示", "当前素材库中暂无角色分组。")
+            return
+        reply = QMessageBox.question(
+            self,
+            "清空全部角色分组",
+            f"确定清空当前全部 {len(self._characters)} 个角色分组吗？\n\n"
+            "说明：仅清空角色分组，不会删除任何表情包图片或动图文件；"
+            "清空后你可以完全使用「参考图定向认人...」按指定人物逐个建立精准分组。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.clear_all_characters()
+        except Exception as exc:
+            QMessageBox.critical(self, "清空分组失败", str(exc))
+
+    def _on_unassign_selected_assets(self) -> None:
+        ids = self._selected_asset_ids()
+        if not ids:
+            QMessageBox.information(self, "提示", "请先在左侧素材网格中选中误分的图片或动图。")
+            return
+        try:
+            with LibraryStore(self._db_edit.text().strip()) as store:
+                count = store.unassign_assets_character(ids)
+        except Exception as exc:
+            QMessageBox.critical(self, "移出素材失败", str(exc))
+            return
+        self._status_label.setText(f"已将 {count} 条素材移出当前角色分组（恢复为未归类）。")
         self.refresh_library()
 
     # ------------------------------------------------------------------
@@ -1010,6 +1159,11 @@ class LibraryWorkbenchTab(QWidget):
         self._reproc_run_btn.setEnabled((not busy) and (self._current_asset() is not None))
         self._cluster_btn.setEnabled(not busy)
         self._match_ref_btn.setEnabled(not busy)
+        self._rename_char_btn.setEnabled(not busy)
+        self._merge_char_btn.setEnabled(not busy)
+        self._delete_char_btn.setEnabled(not busy)
+        self._unassign_assets_btn.setEnabled(not busy)
+        self._clear_chars_btn.setEnabled(not busy)
 
     def _on_worker_failed(self, err_msg: str, _tb: str) -> None:
         self._set_busy(False, f"操作失败：{err_msg}")

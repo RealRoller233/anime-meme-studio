@@ -12,6 +12,7 @@ from PIL import Image
 # 无头测试环境强制使用 Qt offscreen 平台插件，避免依赖物理显示器
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+QtCore = pytest.importorskip("PySide6.QtCore")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
 from anime_meme.core.anime_ai import BUILTIN_MODELS  # noqa: E402
@@ -233,12 +234,22 @@ def test_library_tab_and_custom_ffmpeg_ui_offscreen(
         reproc_spec = lib.build_reprocess_spec()
         assert reproc_spec.gif_fps == 12
 
-        # 点击角色列表中「坂本博士」后，网格应自动过滤为 1 条静图
+        # 点击角色列表中「坂本博士」后，网格应自动过滤为 1 条静图，且角色列表仍保持选中高亮不丢失
         lib._on_character_item_clicked(lib._char_list.item(0))
         assert lib._grid.count() == 1
         assert lib._reproc_static_widget.isHidden() is False
+        assert lib._selected_character_id() == "char_001"
+        assert lib._char_list.currentItem() is not None
+        assert lib._char_list.currentItem().data(QtCore.Qt.ItemDataRole.UserRole) == "char_001"
 
-        # 重置筛选恢复 2 条
+        # 删除不准确的角色分组后，自动恢复查看全部 2 条素材且原图文件仍在
+        unassigned = lib.delete_character_by_id("char_001")
+        assert unassigned == 1
+        assert lib._char_list.count() == 0
+        assert lib._grid.count() == 2
+        assert img_path.exists()
+
+        # 重置筛选保持 2 条
         lib.reset_filters()
         assert lib._grid.count() == 2
 
