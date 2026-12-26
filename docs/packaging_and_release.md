@@ -24,7 +24,7 @@
    - **Ubuntu / Debian**：`anime-meme-studio_<ver>_amd64.deb`
    - **Fedora / RHEL**：`anime-meme-studio-<ver>-1.*.x86_64.rpm`
    - **Linux 通用**：`anime-meme-studio-<ver>-linux-x86_64.tar.gz`（如已安装 `appimagetool` 同步产出 `.AppImage`）
-   - **Arch Linux**：`PKGBUILD`
+   - **Arch Linux**：`PKGBUILD`（源码原生版）与 `PKGBUILD-bin`（零缺包预编译二进制版，推荐日常安装）
    - **校验清单**：`SHA256SUMS.txt`
 
 你在 GitHub Releases 页面检查草稿无误、补充中文更新说明后点击 **Publish release** 即可正式对外发布，旧版本用户的「检查更新」功能会自动发现该新版本。
@@ -33,12 +33,14 @@
 
 ## 二、各平台本地手动打包说明
 
-### 1. Arch Linux（使用 `PKGBUILD` 原生安装）
+### 1. Arch Linux（推荐 `PKGBUILD-bin` 零缺包一键安装，另附源码版 `PKGBUILD`）
 ```bash
-# 安装打包工具与常用依赖（如尚未安装）
-sudo pacman -S --needed base-devel python-build python-installer python-wheel python-setuptools ffmpeg pyside6
+# 方式 A（推荐，仅依赖官方仓库 ffmpeg，无需从 AUR 编 Python 依赖）：
+cd packaging/arch
+makepkg -p PKGBUILD-bin -si
 
-# 若从正式 GitHub Release 构建：
+# 方式 B（源码原生版，需系统/AUR 已具备全部 Python 依赖）：
+sudo pacman -S --needed base-devel python-build python-installer python-wheel python-setuptools ffmpeg pyside6
 cd packaging/arch
 updpkgsums          # 将 PKGBUILD 中的 SKIP 替换为正式源码包 SHA256
 makepkg -si         # 构建并安装到系统（自动注册桌面应用菜单快捷方式）

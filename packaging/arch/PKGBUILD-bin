@@ -1,0 +1,52 @@
+# Maintainer: RealRoller233 <https://github.com/RealRoller233/anime-meme-studio>
+# Arch Linux 零缺包二进制版 PKGBUILD（推荐日常直接安装，GPL-3.0-or-later）
+#
+# 说明：
+# - 直接打包 GitHub Release 发布的预编译 Linux 二进制包（内置完整 PySide6/PyAV/ONNX/OpenCV 运行时），
+#   系统仅需官方仓库自带的 ffmpeg，无需从 AUR 编译额外 Python 包；
+# - 本地实测安装：把本文件改名为 PKGBUILD，或直接执行 `makepkg -p PKGBUILD-bin -si`；
+# - 若从正式 GitHub Release 下载构建，请先运行 `updpkgsums PKGBUILD-bin` 写入真实 SHA256。
+
+pkgname=anime-meme-studio-bin
+_pkgname=anime-meme-studio
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform AI anime meme generator studio (pre-built binary, static images, GIFs & character clustering)"
+arch=('x86_64')
+url="https://github.com/RealRoller233/anime-meme-studio"
+license=('GPL-3.0-or-later')
+provides=('anime-meme-studio')
+conflicts=('anime-meme-studio')
+depends=(
+  'ffmpeg'
+  'glibc'
+)
+optdepends=(
+  'wqy-zenhei: Chinese CJK font for subtitle burning'
+  'noto-fonts-cjk: Noto CJK font for subtitle burning'
+)
+options=('!strip' '!debug')
+source=(
+  "${_pkgname}-${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-${pkgver}-linux-x86_64.tar.gz"
+  "anime-meme-studio.desktop::${url}/raw/v${pkgver}/packaging/linux/anime-meme-studio.desktop"
+)
+sha256sums=('SKIP' 'SKIP')
+
+package() {
+  install -dm755 "${pkgdir}/opt/${_pkgname}"
+  cp -dr --no-preserve=ownership "${srcdir}/${_pkgname}/." "${pkgdir}/opt/${_pkgname}/"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -sf "/opt/${_pkgname}/anime-meme-gui" "${pkgdir}/usr/bin/anime-meme-gui"
+
+  install -Dm644 "${srcdir}/anime-meme-studio.desktop" \
+    "${pkgdir}/usr/share/applications/${_pkgname}.desktop"
+
+  if [[ -f "${srcdir}/${_pkgname}/_internal/LICENSE" ]]; then
+    install -Dm644 "${srcdir}/${_pkgname}/_internal/LICENSE" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  elif [[ -f "${srcdir}/${_pkgname}/LICENSE" ]]; then
+    install -Dm644 "${srcdir}/${_pkgname}/LICENSE" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

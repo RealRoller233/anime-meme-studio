@@ -123,6 +123,11 @@ def test_gplv3_license_and_packaging_manifests_integrity() -> None:
     assert "'ffmpeg'" in pkgbuild
     assert "'pyside6'" in pkgbuild
 
+    pkgbuild_bin = (PROJECT_ROOT / "packaging" / "arch" / "PKGBUILD-bin").read_text(encoding="utf-8")
+    assert "pkgname=anime-meme-studio-bin" in pkgbuild_bin
+    assert "license=('GPL-3.0-or-later')" in pkgbuild_bin
+    assert "'ffmpeg'" in pkgbuild_bin
+
     desktop = (
         PROJECT_ROOT / "packaging" / "linux" / "anime-meme-studio.desktop"
     ).read_text(encoding="utf-8")

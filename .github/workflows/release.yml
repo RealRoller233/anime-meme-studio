@@ -108,16 +108,21 @@ jobs:
           V="${{ github.event.inputs.version }}"
           if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
-      - name: Install Linux packaging tools (dpkg-deb / rpm / libfuse2)
+      - name: Install Linux packaging tools (dpkg-deb / rpm / appimagetool)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg dpkg-dev rpm libfuse2 libegl1 libxkbcommon-x11-0 libxcb-cursor0
+          sudo apt-get install -y ffmpeg dpkg-dev rpm curl libfuse2 libegl1 libxkbcommon-x11-0 libxcb-cursor0
+          curl -fSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
       - name: Install dependencies & PyInstaller
         run: |
           python -m pip install --upgrade pip uv
           uv venv .venv --python 3.12
           uv pip install --python .venv/bin/python -e ".[gui]" pyinstaller
       - name: Build PyInstaller bundle and Linux packages
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
           pyinstaller --clean --noconfirm packaging/pyinstaller/anime-meme-studio.spec
@@ -138,9 +143,10 @@ jobs:
         with:
           path: all-artifacts
           merge-multiple: true
-      - name: Include Arch Linux PKGBUILD & compute SHA256SUMS
+      - name: Include Arch Linux PKGBUILDs & compute SHA256SUMS
         run: |
           cp packaging/arch/PKGBUILD all-artifacts/PKGBUILD
+          cp packaging/arch/PKGBUILD-bin all-artifacts/PKGBUILD-bin
           cd all-artifacts
           sha256sum * > SHA256SUMS.txt
       - name: Publish Draft GitHub Release
