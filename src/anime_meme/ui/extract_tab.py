@@ -81,6 +81,8 @@ class ExtractWorkbenchTab(QWidget):
         self._syncing_subjects = False
         self._expr_unlimited = False
         self._has_detected_soft_sub = False
+        self._sub_controls_were_enabled = False
+        self._saved_active_sub_mode: SubtitleMode = SubtitleMode.SPECIAL_PRIORITY
         self._build_ui()
         self._update_mode_visibility()
         self._update_subtitle_controls_enabled()
@@ -587,14 +589,28 @@ class ExtractWorkbenchTab(QWidget):
         )
 
     def _update_subtitle_controls_enabled(self) -> None:
-        """未检测到字幕时将字幕筛选栏置灰不可点，并默认按无字幕情形处理。"""
+        """未检测到字幕时将字幕筛选栏置灰并显示「不限制字幕」，检测到字幕后恢复可用模式。"""
         enabled = self._has_subtitle_source()
+        if not enabled:
+            if self._sub_controls_were_enabled:
+                cur_data = self._sub_mode_combo.currentData()
+                if cur_data is not None:
+                    self._saved_active_sub_mode = SubtitleMode(cur_data)
+            unlimited_idx = self._sub_mode_combo.findData(SubtitleMode.UNLIMITED)
+            if unlimited_idx >= 0:
+                self._sub_mode_combo.setCurrentIndex(unlimited_idx)
+        elif not self._sub_controls_were_enabled:
+            restore_idx = self._sub_mode_combo.findData(self._saved_active_sub_mode)
+            if restore_idx >= 0:
+                self._sub_mode_combo.setCurrentIndex(restore_idx)
+
+        self._sub_controls_were_enabled = enabled
         self._sub_mode_combo.setEnabled(enabled)
         self._sub_strict_cb.setEnabled(enabled)
         self._burn_sub_cb.setEnabled(enabled)
         if not enabled:
             self._sub_hint_label.setText(
-                "未检测到软字幕：字幕筛选已自动置灰，默认按无字幕情形处理（如需启用可手动选外挂字幕或勾选硬字幕估算）。"
+                "未检测到软字幕：字幕筛选已自动置灰并默认设为「不限制字幕」（如需启用可手动选外挂字幕或勾选硬字幕估算）。"
             )
         elif self._has_detected_soft_sub:
             self._sub_hint_label.setText("已检测到可用软字幕，可自由选择筛选模式与烧录选项。")
@@ -614,6 +630,7 @@ class ExtractWorkbenchTab(QWidget):
         self._sub_strict_cb.setChecked(False)
         self._hard_sub_cb.setChecked(False)
         self._burn_sub_cb.setChecked(False)
+        self._saved_active_sub_mode = SubtitleMode.UNLIMITED
         unlimited_sub_idx = self._sub_mode_combo.findData(SubtitleMode.UNLIMITED)
         if unlimited_sub_idx >= 0:
             self._sub_mode_combo.setCurrentIndex(unlimited_sub_idx)

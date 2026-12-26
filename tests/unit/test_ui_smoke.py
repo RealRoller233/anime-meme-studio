@@ -59,12 +59,13 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         tab._apply_expr_preset(ExpressionPreset.HIGH)
         assert tab._expr_slider.value() == 85
 
-        # 3. 验证未检测到字幕时字幕筛选栏变灰不可点且默认按无字幕情形处理
+        # 3. 验证未检测到字幕时字幕筛选栏变灰不可点，且下拉框视觉上也默认显示「不限制字幕」
         assert tab._sub_mode_combo.isEnabled() is False
+        assert SubtitleMode(tab._sub_mode_combo.currentData()) is SubtitleMode.UNLIMITED
         assert tab._burn_sub_cb.isEnabled() is False
         assert tab.build_task_spec().subtitle_mode is SubtitleMode.UNLIMITED
 
-        # 探测到内嵌软字幕轨后字幕栏自动恢复可点
+        # 探测到内嵌软字幕轨后字幕栏自动恢复可点并切回默认「特殊吐槽字幕优先」
         tab._on_subtitles_probed(
             (
                 [
@@ -80,6 +81,7 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
             )
         )
         assert tab._sub_mode_combo.isEnabled() is True
+        assert SubtitleMode(tab._sub_mode_combo.currentData()) is SubtitleMode.SPECIAL_PRIORITY
         assert tab._burn_sub_cb.isEnabled() is True
 
         # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物
