@@ -48,7 +48,7 @@ from anime_meme.core.config import (
     SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy
-from anime_meme.core.progress import ProgressEvent
+from anime_meme.core.progress import ProgressEvent, TaskControl
 from anime_meme.core.subtitle import (
     EmbeddedSubtitleStreamInfo,
     discover_external_subtitle,
@@ -74,6 +74,7 @@ class ExtractWorkbenchTab(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._extract_worker: FunctionWorker | None = None
+        self._extract_control: TaskControl | None = None
         self._probe_worker: FunctionWorker | None = None
         self._last_output_dir: Path | None = None
         self._syncing_expr = False
@@ -393,6 +394,20 @@ class ExtractWorkbenchTab(QWidget):
         self._run_btn.setMinimumHeight(36)
         self._run_btn.clicked.connect(self._on_start_extract)
         action_row.addWidget(self._run_btn, stretch=2)
+
+        self._pause_btn = QPushButton("暂停")
+        self._pause_btn.setMinimumHeight(36)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setToolTip("在当前步骤安全点暂停后台提取（不计入 ETA 耗时），再次点击继续")
+        self._pause_btn.clicked.connect(self.toggle_pause_extract)
+        action_row.addWidget(self._pause_btn, stretch=1)
+
+        self._stop_btn = QPushButton("停止")
+        self._stop_btn.setMinimumHeight(36)
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setToolTip("安全停止当前提取任务，已导出的文件将保留在输出目录")
+        self._stop_btn.clicked.connect(self.stop_extract)
+        action_row.addWidget(self._stop_btn, stretch=1)
 
         self._clear_optional_btn = QPushButton("清空全部非必选项")
         self._clear_optional_btn.setToolTip(
@@ -798,28 +813,94 @@ class ExtractWorkbenchTab(QWidget):
         self._log_box.clear()
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
+        self._last_output_dir = Path(spec.output_dir)
+        control = TaskControl()
+        self._extract_control = control
         self._set_running(True, f"正在后台提取：{Path(spec.video_path).name} ...")
         worker = FunctionWorker(
             execute_extract_task,
             spec,
             inject_progress_callback=True,
+            task_control=control,
             parent=self,
         )
         worker.progress_updated.connect(self._on_extract_progress)
         worker.succeeded.connect(self._on_extract_succeeded)
+        worker.cancelled.connect(self._on_extract_cancelled)
         worker.failed.connect(self._on_extract_failed)
         self._extract_worker = worker
         worker.start()
 
+    def toggle_pause_extract(self) -> bool:
+        """在提取运行中切换暂停与继续，返回切换后的暂停状态。"""
+        control = self._extract_control
+        if control is None or control.is_cancelled:
+            return False
+        if control.is_paused:
+            control.resume()
+            self._pause_btn.setText("暂停")
+            self._status_label.setText(
+                f"已恢复提取（当前进度 {self._progress.value()}%）..."
+            )
+            return False
+        control.pause()
+        self._pause_btn.setText("继续")
+        self._status_label.setText(
+            f"已暂停（当前进度 {self._progress.value()}%），点击「继续」恢复提取或点「停止」结束任务。"
+        )
+        return True
+
+    def stop_extract(self) -> bool:
+        """向正在运行或暂停中的提取任务发送安全停止指令。"""
+        control = self._extract_control
+        if control is None:
+            return False
+        control.cancel()
+        self._pause_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
+        self._status_label.setText("正在安全停止当前提取任务，请稍候...")
+        return True
+
+    def cleanup(self) -> None:
+        """窗口关闭时安全停止后台提取任务，避免残留子进程。"""
+        if self._extract_control is not None:
+            self._extract_control.cancel()
+        if self._extract_worker is not None and self._extract_worker.isRunning():
+            self._extract_worker.wait(1500)
+
     def _on_extract_progress(self, event: object) -> None:
         if isinstance(event, ProgressEvent):
             self._progress.setValue(max(0, min(100, int(round(event.overall_percent)))))
-            self._status_label.setText(event.format_status_text())
+            if self._extract_control is not None and self._extract_control.is_paused:
+                self._status_label.setText(
+                    f"已暂停（当前进度 {self._progress.value()}%），点击「继续」恢复提取。"
+                )
+            elif self._extract_control is not None and self._extract_control.is_cancelled:
+                self._status_label.setText("正在安全停止当前提取任务，请稍候...")
+            else:
+                self._status_label.setText(event.format_status_text())
 
     def _set_running(self, running: bool, status_text: str) -> None:
         self._run_btn.setEnabled(not running)
+        self._clear_optional_btn.setEnabled(not running)
+        self._pause_btn.setEnabled(running)
+        self._stop_btn.setEnabled(running)
+        if not running:
+            self._pause_btn.setText("暂停")
+            self._extract_control = None
         self._progress.setVisible(running)
         self._status_label.setText(status_text)
+
+    def _on_extract_cancelled(self, reason: str) -> None:
+        if self._last_output_dir is not None and self._last_output_dir.exists():
+            self._open_out_btn.setEnabled(True)
+        self._set_running(False, f"提取已停止：{reason}（已导出的文件保留在输出目录）")
+        self.append_log(f"[已停止] {reason}")
+        QMessageBox.information(
+            self,
+            "任务已停止",
+            f"{reason}\n\n在停止前已导出的图片/动图文件均已完好保留在输出目录中。",
+        )
 
     def _on_extract_succeeded(self, summary: ExtractTaskSummary) -> None:
         self._last_output_dir = summary.output_dir

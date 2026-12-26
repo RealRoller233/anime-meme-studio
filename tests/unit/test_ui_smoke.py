@@ -22,7 +22,7 @@ from anime_meme.core.config import (  # noqa: E402
     SubtitleMode,
 )
 from anime_meme.core.ffmpeg_utils import set_configured_ffmpeg_path  # noqa: E402
-from anime_meme.core.progress import ProgressEvent  # noqa: E402
+from anime_meme.core.progress import ProgressEvent, TaskControl  # noqa: E402
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo  # noqa: E402
 from anime_meme.core.user_settings import SETTINGS_PATH_ENV  # noqa: E402
 from anime_meme.storage import AssetKind, LibraryStore  # noqa: E402
@@ -146,6 +146,25 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         )
         assert tab._progress.value() == 64
         assert "约 12 秒" in tab._status_label.text()
+
+        # 7. 验证提取工作台「暂停 / 继续」与「停止」按钮联动
+        assert tab._pause_btn.isEnabled() is False
+        assert tab._stop_btn.isEnabled() is False
+        ctrl = TaskControl()
+        tab._extract_control = ctrl
+        tab._set_running(True, "运行中...")
+        assert tab._pause_btn.isEnabled() is True
+        assert tab._stop_btn.isEnabled() is True
+        assert tab.toggle_pause_extract() is True
+        assert tab._pause_btn.text() == "继续"
+        assert ctrl.is_paused is True
+        assert tab.toggle_pause_extract() is False
+        assert tab._pause_btn.text() == "暂停"
+        assert ctrl.is_paused is False
+        assert tab.stop_extract() is True
+        assert ctrl.is_cancelled is True
+        assert tab._stop_btn.isEnabled() is False
+        tab._set_running(False, "就绪")
     finally:
         window.close()
         app.processEvents()

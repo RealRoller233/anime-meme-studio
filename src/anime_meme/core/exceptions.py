@@ -29,3 +29,7 @@ class SubtitleError(AnimeMemeError):
 
 class ExportError(AnimeMemeError):
     """静态图或动态图裁剪、编码与导出失败时抛出。"""
+
+
+class TaskCancelledError(AnimeMemeError):
+    """用户主动停止（取消）后台分析或导出任务时抛出的受控中断异常。"""

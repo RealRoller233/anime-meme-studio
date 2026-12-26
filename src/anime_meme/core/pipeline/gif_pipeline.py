@@ -38,7 +38,7 @@ from anime_meme.core.cropping import (
 from anime_meme.core.encoding import encode_animated_frames
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
-from anime_meme.core.progress import ProgressCallback, ProgressTracker
+from anime_meme.core.progress import ProgressCallback, ProgressTracker, TaskControl
 from anime_meme.core.scoring import (
     EmotionCategory,
     ExpressionScore,
@@ -284,6 +284,7 @@ def run_gif_pipeline(
     progress_callback: ProgressCallback | None = None,
     encode_workers: int | None = None,
     ai_batch_size: int = 8,
+    task_control: TaskControl | None = None,
 ) -> GifPipelineReport:
     """执行端到端动图（GIF / Animated WebP / APNG）提取与三层动态裁剪流程。
 
@@ -328,6 +329,11 @@ def run_gif_pipeline(
     )
     batch_cap = max(1, int(ai_batch_size))
 
+    def _checkpoint() -> None:
+        if task_control is not None:
+            task_control.checkpoint()
+
+    _checkpoint()
     tracker = ProgressTracker(
         progress_callback,
         stage_weights=(
@@ -335,6 +341,7 @@ def run_gif_pipeline(
             ("ai_analyze", "代表帧微批 AI 与字幕评估", 0.35),
             ("gif_encode", "三层裁剪与并发 FFmpeg 编码", 0.45),
         ),
+        task_control=task_control,
     )
     tracker.update("scene_detect", 0, 2, message="正在探测视频与切分镜头...", force=True)
 
@@ -419,6 +426,7 @@ def run_gif_pipeline(
         message=f"已选出 {len(clips)} 个候选动作片段",
         force=True,
     )
+    _checkpoint()
 
     # 2. 逐段处理（每段仅几十帧，有界并发编码，编完立即释放内存）
     exported_items: list[ExportedGifCandidate] = []
@@ -650,6 +658,7 @@ def run_gif_pipeline(
             ),
             start=1,
         ):
+            _checkpoint()
             clip = clips[clip_idx]
             if len(decoded_frames) < 2:
                 tracker.update("ai_analyze", clip_done_idx, total_clips, message=f"评估片段 {clip_done_idx}/{total_clips}")
@@ -767,6 +776,7 @@ def run_gif_pipeline(
                 for seg_idx, re_decoded in iter_video_clip_segments(
                     metadata.path, seg_windows, sample_fps=float(exp.gif_fps)
                 ):
+                    _checkpoint()
                     if len(re_decoded) < 2:
                         continue
                     seg = ranked_segments[seg_idx]
@@ -806,6 +816,7 @@ def run_gif_pipeline(
             for seg_idx, re_decoded in iter_video_clip_segments(
                 metadata.path, seg_windows, sample_fps=float(exp.gif_fps)
             ):
+                _checkpoint()
                 if len(re_decoded) < 2:
                     continue
                 seg = ranked_segments[seg_idx]
@@ -851,6 +862,7 @@ def run_gif_pipeline(
                     ),
                     start=1,
                 ):
+                    _checkpoint()
                     if stop_submitting:
                         break
                     clip = clips[clip_idx]
@@ -871,6 +883,7 @@ def run_gif_pipeline(
                         )
 
                     for seg_frames, seg_timestamps in pure_segments:
+                        _checkpoint()
                         if max_exports is not None and submitted_order >= max_exports:
                             stop_submitting = True
                             break
@@ -956,6 +969,7 @@ def run_gif_pipeline(
                 ),
                 start=1,
             ):
+                _checkpoint()
                 if max_exports is not None and len(exported_items) >= max_exports:
                     break
                 clip = clips[clip_idx]
@@ -975,6 +989,7 @@ def run_gif_pipeline(
                     )
 
                 for seg_frames, seg_timestamps in pure_segments:
+                    _checkpoint()
                     if max_exports is not None and len(exported_items) >= max_exports:
                         break
                     if len(seg_frames) < 2:

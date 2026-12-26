@@ -43,7 +43,8 @@ class MainWindow(QMainWindow):
         logging.getLogger(ROOT_LOGGER_NAME).addHandler(self._log_handler)
 
     def closeEvent(self, event: object) -> None:
-        """关闭窗口时安全释放动图预览句柄并移除日志处理器。"""
+        """关闭窗口时安全停止后台提取、释放动图预览句柄并移除日志处理器。"""
+        self.extract_tab.cleanup()
         self.library_tab.cleanup()
         logging.getLogger(ROOT_LOGGER_NAME).removeHandler(self._log_handler)
         super().closeEvent(event)  # type: ignore[arg-type]

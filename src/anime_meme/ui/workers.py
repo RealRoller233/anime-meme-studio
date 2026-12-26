@@ -16,12 +16,16 @@ from typing import Any
 from PySide6.QtCore import QObject, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QImage
 
+from anime_meme.core.exceptions import TaskCancelledError
+from anime_meme.core.progress import TaskControl
+
 
 class FunctionWorker(QThread):
-    """通用后台函数执行线程，支持实时进度回调信号，完成后通过 Qt 信号回调主线程。"""
+    """通用后台函数执行线程，支持实时进度回调与协作式暂停/停止信号。"""
 
     succeeded = Signal(object)
     failed = Signal(str, str)
+    cancelled = Signal(str)
     progress_updated = Signal(object)
 
     def __init__(
@@ -29,6 +33,7 @@ class FunctionWorker(QThread):
         fn: Callable[..., Any],
         *args: Any,
         inject_progress_callback: bool = False,
+        task_control: TaskControl | None = None,
         parent: QObject | None = None,
         **kwargs: Any,
     ) -> None:
@@ -36,19 +41,30 @@ class FunctionWorker(QThread):
         self._fn = fn
         self._args = args
         self._inject_progress = inject_progress_callback
+        self._task_control = task_control
         self._kwargs = dict(kwargs)
+
+    @property
+    def task_control(self) -> TaskControl | None:
+        """返回当前线程绑定的协作式任务控制器。"""
+        return self._task_control
 
     def _emit_progress(self, event: object) -> None:
         """由核心流水线调用的线程安全进度转发回调。"""
         self.progress_updated.emit(event)
 
     def run(self) -> None:
-        """在独立后台线程中执行目标函数，捕获所有异常避免崩溃主进程。"""
+        """在独立后台线程中执行目标函数，捕获取消与异常避免崩溃主进程。"""
         call_kwargs = dict(self._kwargs)
         if self._inject_progress:
             call_kwargs["progress_callback"] = self._emit_progress
+        if self._task_control is not None:
+            call_kwargs["task_control"] = self._task_control
         try:
             result = self._fn(*self._args, **call_kwargs)
+        except TaskCancelledError as exc:
+            self.cancelled.emit(str(exc) or "用户已停止任务。")
+            return
         except Exception as exc:
             self.failed.emit(str(exc), traceback.format_exc())
             return

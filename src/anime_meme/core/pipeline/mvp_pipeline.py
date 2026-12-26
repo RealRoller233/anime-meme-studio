@@ -27,7 +27,7 @@ from anime_meme.core.encoding.image_encoder import save_static_image
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.pipeline.models import ExportedCandidate, MvpPipelineReport
-from anime_meme.core.progress import ProgressCallback, ProgressTracker
+from anime_meme.core.progress import ProgressCallback, ProgressTracker, TaskControl
 from anime_meme.core.scoring import (
     EmotionCategory,
     ExpressionScore,
@@ -128,6 +128,7 @@ def run_mvp_pipeline(
     write_manifest: bool = True,
     progress_callback: ProgressCallback | None = None,
     ai_batch_size: int = 8,
+    task_control: TaskControl | None = None,
 ) -> MvpPipelineReport:
     """执行端到端静态表情包提取流程（支持可选 ONNX 主体识别与智能居中留白裁剪）。
 
@@ -171,7 +172,12 @@ def run_mvp_pipeline(
 
     target_dir = Path(output_dir) if output_dir is not None else Path(effective_config.output_dir)
 
+    def _checkpoint() -> None:
+        if task_control is not None:
+            task_control.checkpoint()
+
     # 1. 探测原视频元信息
+    _checkpoint()
     tracker = ProgressTracker(
         progress_callback,
         stage_weights=(
@@ -180,6 +186,7 @@ def run_mvp_pipeline(
             ("ai_analyze", "AI 主体与表情微批分析", 0.35),
             ("export", "高清回取与编码导出", 0.15),
         ),
+        task_control=task_control,
     )
     tracker.update("scene_detect", 0, 2, message="正在探测视频与切分镜头...", force=True)
     metadata = probe_video(video_path)
@@ -199,6 +206,7 @@ def run_mvp_pipeline(
         end_sec=effective_config.selection.end_sec,
     )
     tracker.update("scene_detect", 1, 2, message=f"已识别 {len(scenes)} 个镜头，正在检查字幕...", force=True)
+    _checkpoint()
     resolved_sub_track: SubtitleTrack | None = subtitle_track
     if resolved_sub_track is None and (
         auto_load_subtitle or subtitle_path is not None or subtitle_stream_index is not None
@@ -239,6 +247,7 @@ def run_mvp_pipeline(
         selection_profile=effective_config.selection,
         keep_rgb=True,
     ):
+        _checkpoint()
         assert sample.rgb is not None
         sampled_count += 1
         rel_progress = int(max(0.0, min(1000.0, ((sample.timestamp_sec - eff_start) / eff_span) * 1000.0)))
@@ -471,6 +480,7 @@ def run_mvp_pipeline(
         if subject_analyzer is None and not subtitle_active:
             tracker.update("ai_analyze", 1, 1, message="零 AI 模式，直接导出", force=True)
             for idx_p, (pending, hq_frame) in enumerate(zip(pending_exports, hq_frames), start=1):
+                _checkpoint()
                 subject_filtered_count += _export_frame_with_crop(pending, hq_frame.rgb, None)
                 tracker.update(
                     "export",
@@ -485,6 +495,7 @@ def run_mvp_pipeline(
             processed_cnt = 0
             pair_iter = zip(pending_exports, hq_frames)
             while True:
+                _checkpoint()
                 chunk_pairs = []
                 for _ in range(batch_cap):
                     nxt = next(pair_iter, None)
@@ -502,6 +513,7 @@ def run_mvp_pipeline(
                 )
 
                 for (pending, hq_frame), analysis in zip(chunk_pairs, chunk_analyses):
+                    _checkpoint()
                     processed_cnt += 1
                     expr_score: ExpressionScore | None = None
                     if subject_analyzer is not None and analysis is not None:
@@ -551,6 +563,7 @@ def run_mvp_pipeline(
             processed_cnt = 0
             pair_iter = zip(pending_exports, hq_frames)
             while True:
+                _checkpoint()
                 chunk_pairs = []
                 for _ in range(batch_cap):
                     nxt = next(pair_iter, None)
@@ -568,6 +581,7 @@ def run_mvp_pipeline(
                 )
 
                 for (pending, hq_frame), analysis in zip(chunk_pairs, chunk_analyses):
+                    _checkpoint()
                     processed_cnt += 1
                     expr_score = None
                     if subject_analyzer is not None and analysis is not None:
@@ -637,6 +651,7 @@ def run_mvp_pipeline(
                 for exp_idx, ((pending, analysis, expr_score, sub_eval), hq_frame) in enumerate(
                     zip(matched_records, final_frames), start=1
                 ):
+                    _checkpoint()
                     subject_filtered_count += _export_frame_with_crop(
                         pending,
                         hq_frame.rgb,

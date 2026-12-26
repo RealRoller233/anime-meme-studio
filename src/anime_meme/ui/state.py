@@ -33,7 +33,7 @@ from anime_meme.core.pipeline import (
     run_gif_pipeline,
     run_mvp_pipeline,
 )
-from anime_meme.core.progress import ProgressCallback
+from anime_meme.core.progress import ProgressCallback, TaskControl
 from anime_meme.core.scoring import EmotionCategory, parse_emotion_categories
 from anime_meme.core.subject import OnnxSubjectAnalyzer
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo
@@ -200,6 +200,7 @@ def execute_extract_task(
     spec: ExtractTaskSpec,
     *,
     progress_callback: ProgressCallback | None = None,
+    task_control: TaskControl | None = None,
 ) -> ExtractTaskSummary:
     """在后台线程中执行完整提取任务（可选 ONNX AI + 字幕烧录 + 自动入库 SQLite）。"""
     spec.validate()
@@ -252,6 +253,7 @@ def execute_extract_task(
             max_exports=spec.max_exports,
             write_manifest=True,
             progress_callback=progress_callback,
+            task_control=task_control,
         )
         if spec.auto_save_db and spec.db_path.strip():
             resolved_db = Path(spec.db_path.strip())
@@ -293,6 +295,7 @@ def execute_extract_task(
         max_exports=spec.max_exports,
         write_manifest=True,
         progress_callback=progress_callback,
+        task_control=task_control,
     )
     if spec.auto_save_db and spec.db_path.strip():
         resolved_db = Path(spec.db_path.strip())
