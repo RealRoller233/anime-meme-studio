@@ -324,13 +324,17 @@ def plan_dynamic_gif_crop(
     max_h = profile.gif_max_height
 
     if effective_mode is GifCropMode.MOTION_PRIORITY_FLEXIBLE_RATIO:
-        # 运动完整优先（默认）：第 2 层仅按留白外扩，不强行固定高宽比；第 3 层把 max_w/max_h 当作外接上限
+        # 运动完整优先（默认）：留空时纯柔性比例；用户显式指定高宽比时优先扩展真实原图凑近目标比例，
+        # 绝不裁掉动作肢体、绝不强加假补边（撞满原图边界时允许柔性偏离）
+        preferred_ratio = (
+            parse_aspect_ratio(aspect_ratio) if aspect_ratio is not None else None
+        )
         crop_region = compute_crop_region(
             envelope.bbox,
             image_width,
             image_height,
             padding_ratio=effective_padding,
-            aspect_ratio=None,
+            aspect_ratio=preferred_ratio,
             allow_overflow_padding=False,
             target_label="motion_priority",
         )

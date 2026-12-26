@@ -84,7 +84,7 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert SubtitleMode(tab._sub_mode_combo.currentData()) is SubtitleMode.SPECIAL_PRIORITY
         assert tab._burn_sub_cb.isEnabled() is True
 
-        # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物
+        # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物，且支持设定动图高宽比与留白
         assert tab._cb_scenery.isHidden() is False
         tab._mode_gif_rb.setChecked(True)
         assert tab._cb_scenery.isHidden() is True
@@ -92,9 +92,13 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._cb_human.isChecked() is True
         assert tab._cb_animal.isChecked() is True
         assert tab._cb_all.isChecked() is True
+        tab._gif_ratio_combo.setCurrentText("1:1")
+        tab._gif_padding_spin.setValue(0.25)
         spec = tab.build_task_spec()
         assert spec.mode is ExtractMode.ANIMATED_GIF
         assert spec.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        assert spec.aspect_ratio == "1:1"
+        assert spec.crop_padding == pytest.approx(0.25)
         assert spec.expression_preference == pytest.approx(0.85)
 
         # 动图模式下取消动物后「全部」同步取消，再点「全部」也不会勾上风景
@@ -119,6 +123,7 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert cleared_gif.start_sec is None
         assert cleared_gif.max_exports is None
         assert cleared_gif.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        assert cleared_gif.aspect_ratio == ""
         assert cleared_gif.expression_preset is ExpressionPreset.UNLIMITED
         assert cleared_gif.subtitle_mode is SubtitleMode.UNLIMITED
         assert cleared_gif.crop_subject is False

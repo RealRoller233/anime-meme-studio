@@ -337,6 +337,23 @@ class ExtractWorkbenchTab(QWidget):
         )
         g_row1.addWidget(self._gif_mode_combo)
 
+        g_row1.addWidget(QLabel("高宽比:"))
+        self._gif_ratio_combo = QComboBox()
+        self._gif_ratio_combo.setEditable(True)
+        self._gif_ratio_combo.addItems(["", "1:1", "4:3", "3:4", "16:9"])
+        self._gif_ratio_combo.setPlaceholderText("留空=柔性自动")
+        self._gif_ratio_combo.setToolTip(
+            "运动完整优先模式下优先用真实原图凑近该比例且不裁肢体；严格高宽比+补边模式下精确输出该比例"
+        )
+        g_row1.addWidget(self._gif_ratio_combo)
+
+        g_row1.addWidget(QLabel("留白比例:"))
+        self._gif_padding_spin = QDoubleSpinBox()
+        self._gif_padding_spin.setRange(0.0, 2.0)
+        self._gif_padding_spin.setSingleStep(0.05)
+        self._gif_padding_spin.setValue(0.35)
+        g_row1.addWidget(self._gif_padding_spin)
+
         g_row1.addWidget(QLabel("动图格式:"))
         self._anim_fmt_combo = QComboBox()
         for afmt in AnimatedFormat:
@@ -648,6 +665,7 @@ class ExtractWorkbenchTab(QWidget):
 
         self._crop_subject_cb.setChecked(False)
         self._static_ratio_combo.setCurrentText("")
+        self._gif_ratio_combo.setCurrentText("")
         self._gif_mb_spin.setValue(0.0)
         self._single_clip_cb.setChecked(False)
         self._auto_db_cb.setChecked(False)
@@ -799,8 +817,16 @@ class ExtractWorkbenchTab(QWidget):
             max_exports=max_exp if max_exp > 0 else None,
             image_format=ImageFormat(self._img_fmt_combo.currentData()),
             crop_subject=self._crop_subject_cb.isChecked(),
-            aspect_ratio=self._static_ratio_combo.currentText().strip(),
-            crop_padding=float(self._padding_spin.value()),
+            aspect_ratio=(
+                self._gif_ratio_combo.currentText().strip()
+                if is_gif
+                else self._static_ratio_combo.currentText().strip()
+            ),
+            crop_padding=(
+                float(self._gif_padding_spin.value())
+                if is_gif
+                else float(self._padding_spin.value())
+            ),
             crop_strategy=CropTargetStrategy(self._crop_strategy_combo.currentData()),
             crop_target_index=int(self._target_index_spin.value()),
             animated_format=AnimatedFormat(self._anim_fmt_combo.currentData()),
