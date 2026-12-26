@@ -1,0 +1,151 @@
+name: Build & Publish Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  test-gate:
+    name: Release Test Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Run full pytest suite
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          .venv/bin/pytest -v
+
+  build-windows:
+    name: Package Windows (x64)
+    needs: test-gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}".TrimStart("v") }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Install dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/Scripts/python.exe -e ".[gui]" pyinstaller
+      - name: Build Windows portable ZIP
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\.venv\Scripts;$env:PATH"
+          .\packaging\windows\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/release/*
+
+  build-macos:
+    name: Package macOS (.dmg)
+    needs: test-gate
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version
+        id: meta
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[gui]" pyinstaller
+      - name: Build macOS DMG
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          bash packaging/macos/build_dmg.sh "${{ steps.meta.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/release/*
+
+  build-linux:
+    name: Package Linux (tar.gz / .deb / .rpm / AppImage)
+    needs: test-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version
+        id: meta
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Install Linux packaging tools (dpkg-deb / rpm / libfuse2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg dpkg-dev rpm libfuse2 libegl1 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[gui]" pyinstaller
+      - name: Build PyInstaller bundle and Linux packages
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          pyinstaller --clean --noconfirm packaging/pyinstaller/anime-meme-studio.spec
+          bash packaging/linux/build_linux_packages.sh "${{ steps.meta.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/release/*
+
+  publish-draft-release:
+    name: Create Draft GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: Include Arch Linux PKGBUILD & compute SHA256SUMS
+        run: |
+          cp packaging/arch/PKGBUILD all-artifacts/PKGBUILD
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+      - name: Publish Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: all-artifacts/*

@@ -30,6 +30,7 @@ class UserSettings:
     models_dir: str = "models"
     last_db_path: str = "library.db"
     hf_endpoint: str = ""
+    auto_check_updates: bool = False
 
 
 def get_settings_file_path() -> Path:
@@ -68,6 +69,7 @@ def load_user_settings(path: str | Path | None = None) -> UserSettings:
         models_dir=str(raw.get("models_dir") or "models").strip() or "models",
         last_db_path=str(raw.get("last_db_path") or "library.db").strip() or "library.db",
         hf_endpoint=str(raw.get("hf_endpoint") or "").strip(),
+        auto_check_updates=bool(raw.get("auto_check_updates", False)),
     )
 
 
