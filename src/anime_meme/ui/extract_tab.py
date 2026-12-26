@@ -48,6 +48,7 @@ from anime_meme.core.config import (
     SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy
+from anime_meme.core.progress import ProgressEvent
 from anime_meme.core.subtitle import (
     EmbeddedSubtitleStreamInfo,
     discover_external_subtitle,
@@ -406,7 +407,10 @@ class ExtractWorkbenchTab(QWidget):
         action_row.addWidget(self._open_out_btn, stretch=1)
 
         self._progress = QProgressBar()
-        self._progress.setRange(0, 0)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setFormat("%p%")
+        self._progress.setTextVisible(True)
         self._progress.setVisible(False)
         action_row.addWidget(self._progress, stretch=2)
         outer.addLayout(action_row)
@@ -792,12 +796,25 @@ class ExtractWorkbenchTab(QWidget):
             return
 
         self._log_box.clear()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
         self._set_running(True, f"正在后台提取：{Path(spec.video_path).name} ...")
-        worker = FunctionWorker(execute_extract_task, spec, parent=self)
+        worker = FunctionWorker(
+            execute_extract_task,
+            spec,
+            inject_progress_callback=True,
+            parent=self,
+        )
+        worker.progress_updated.connect(self._on_extract_progress)
         worker.succeeded.connect(self._on_extract_succeeded)
         worker.failed.connect(self._on_extract_failed)
         self._extract_worker = worker
         worker.start()
+
+    def _on_extract_progress(self, event: object) -> None:
+        if isinstance(event, ProgressEvent):
+            self._progress.setValue(max(0, min(100, int(round(event.overall_percent)))))
+            self._status_label.setText(event.format_status_text())
 
     def _set_running(self, running: bool, status_text: str) -> None:
         self._run_btn.setEnabled(not running)

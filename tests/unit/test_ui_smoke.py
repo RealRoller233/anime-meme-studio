@@ -22,6 +22,7 @@ from anime_meme.core.config import (  # noqa: E402
     SubtitleMode,
 )
 from anime_meme.core.ffmpeg_utils import set_configured_ffmpeg_path  # noqa: E402
+from anime_meme.core.progress import ProgressEvent  # noqa: E402
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo  # noqa: E402
 from anime_meme.core.user_settings import SETTINGS_PATH_ENV  # noqa: E402
 from anime_meme.storage import AssetKind, LibraryStore  # noqa: E402
@@ -128,9 +129,23 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._cb_scenery.isChecked() is True
         assert tab.build_task_spec().subjects == (SubjectCategory.ALL,)
 
-        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型，且包含自定义 FFmpeg 路径设置
+        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型，且提取工作台支持真实百分比进度条与 ETA
         assert window.models_tab._table.rowCount() == len(BUILTIN_MODELS)
         assert window.library_tab is not None
+        tab._on_extract_progress(
+            ProgressEvent(
+                stage="ai_analyze",
+                stage_label="AI 主体与表情微批分析",
+                current=4,
+                total=10,
+                overall_percent=64.0,
+                elapsed_sec=3.2,
+                eta_sec=12.0,
+                message="微批分析 4/10",
+            )
+        )
+        assert tab._progress.value() == 64
+        assert "约 12 秒" in tab._status_label.text()
     finally:
         window.close()
         app.processEvents()

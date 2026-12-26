@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from anime_meme.core.cropping import (
 from anime_meme.core.encoding import encode_animated_frames
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
+from anime_meme.core.progress import ProgressCallback, ProgressTracker
 from anime_meme.core.scoring import (
     EmotionCategory,
     ExpressionScore,
@@ -57,7 +60,10 @@ from anime_meme.core.subtitle import (
     render_subtitle_on_frame,
     resolve_subtitle_font_path,
 )
-from anime_meme.core.video.reader import iter_video_frames, probe_video
+from anime_meme.core.video.reader import (
+    iter_video_clip_segments,
+    probe_video,
+)
 from anime_meme.core.video.scene_detector import detect_scenes
 from anime_meme.core.vision.clip_selector import (
     ActionClip,
@@ -230,6 +236,27 @@ def _format_gif_subtitle_summary(track: SubtitleTrack | None) -> str | None:
     return f"外挂软字幕 {name}（有效对白 {len(track.cues)} 条）"
 
 
+def _default_gif_encode_workers() -> int:
+    """计算有界并发 FFmpeg 编码的默认工作线程数（1 ~ 4，兼顾吞吐与内存上限）。"""
+    cpu_cnt = os.cpu_count() or 2
+    return max(1, min(4, cpu_cnt // 2))
+
+
+def _analyze_frames_batch(
+    analyzer: SubjectAnalyzerProtocol,
+    rgbs: Sequence[np.ndarray],
+    *,
+    batch_size: int = 8,
+) -> list[FrameSubjectAnalysis]:
+    """优先调用分析器的微批推理接口，向下兼容仅实现单帧 ``analyze()`` 的 Mock 分析器。"""
+    if not rgbs:
+        return []
+    batch_fn = getattr(analyzer, "analyze_batch", None)
+    if callable(batch_fn):
+        return list(batch_fn(rgbs, batch_size=batch_size))
+    return [analyzer.analyze(rgb) for rgb in rgbs]
+
+
 def run_gif_pipeline(
     video_path: str | Path,
     *,
@@ -254,6 +281,9 @@ def run_gif_pipeline(
     min_duration_sec: float = 0.6,
     max_exports: int | None = None,
     write_manifest: bool = True,
+    progress_callback: ProgressCallback | None = None,
+    encode_workers: int | None = None,
+    ai_batch_size: int = 8,
 ) -> GifPipelineReport:
     """执行端到端动图（GIF / Animated WebP / APNG）提取与三层动态裁剪流程。
 
@@ -286,6 +316,27 @@ def run_gif_pipeline(
         isinstance(max_exports, bool) or not isinstance(max_exports, int) or max_exports < 1
     ):
         raise ConfigError(f"max_exports 必须为正整数，当前值: {max_exports!r}")
+
+    if encode_workers is not None and (
+        isinstance(encode_workers, bool)
+        or not isinstance(encode_workers, int)
+        or encode_workers < 1
+    ):
+        raise ConfigError(f"encode_workers 必须为正整数，当前值: {encode_workers!r}")
+    effective_workers = (
+        encode_workers if encode_workers is not None else _default_gif_encode_workers()
+    )
+    batch_cap = max(1, int(ai_batch_size))
+
+    tracker = ProgressTracker(
+        progress_callback,
+        stage_weights=(
+            ("scene_detect", "镜头切分与动作选段", 0.20),
+            ("ai_analyze", "代表帧微批 AI 与字幕评估", 0.35),
+            ("gif_encode", "三层裁剪与并发 FFmpeg 编码", 0.45),
+        ),
+    )
+    tracker.update("scene_detect", 0, 2, message="正在探测视频与切分镜头...", force=True)
 
     target_dir = Path(output_dir) if output_dir is not None else Path(effective_config.output_dir)
     metadata = probe_video(video_path)
@@ -361,7 +412,15 @@ def run_gif_pipeline(
         if max_exports is not None and len(clips) > max_exports * 3:
             clips = _select_timeline_balanced_clips(clips, max_exports * 3)
 
-    # 2. 逐段处理（每段仅几十帧，处理完立即释放内存）
+    tracker.update(
+        "scene_detect",
+        2,
+        2,
+        message=f"已选出 {len(clips)} 个候选动作片段",
+        force=True,
+    )
+
+    # 2. 逐段处理（每段仅几十帧，有界并发编码，编完立即释放内存）
     exported_items: list[ExportedGifCandidate] = []
     subject_filtered_count = 0
     subtitle_filtered_count = 0
@@ -371,7 +430,20 @@ def run_gif_pipeline(
     used_file_names: set[str] = set()
     evaluated_clip_count = 0
 
+    def _reserve_file_name(scene_index: int, seg_start_sec: float, seg_end_sec: float) -> str:
+        start_ms = int(round(seg_start_sec * 1000))
+        end_ms = int(round(seg_end_sec * 1000))
+        base_name = f"{safe_stem}_s{scene_index:03d}_{start_ms:07d}_{end_ms:07d}"
+        file_name = f"{base_name}.{ext}"
+        suffix = 2
+        while file_name in used_file_names:
+            file_name = f"{base_name}_p{suffix}.{ext}"
+            suffix += 1
+        used_file_names.add(file_name)
+        return file_name
+
     def _encode_segment(
+        file_name: str,
         scene_index: int,
         seg_frames: Sequence[np.ndarray],
         seg_timestamps: Sequence[float],
@@ -428,15 +500,6 @@ def run_gif_pipeline(
                     )
             cropped_frames.append(cropped)
 
-        start_ms = int(round(seg_start_sec * 1000))
-        end_ms = int(round(seg_end_sec * 1000))
-        base_name = f"{safe_stem}_s{scene_index:03d}_{start_ms:07d}_{end_ms:07d}"
-        file_name = f"{base_name}.{ext}"
-        suffix = 2
-        while file_name in used_file_names:
-            file_name = f"{base_name}_p{suffix}.{ext}"
-            suffix += 1
-        used_file_names.add(file_name)
         out_path = target_dir / file_name
 
         exported = encode_animated_frames(
@@ -506,9 +569,10 @@ def run_gif_pipeline(
     ] | None:
         assert subject_analyzer is not None
         key_indices = _sample_keyframe_indices(len(seg_frames), max_samples=5)
-        analyses: list[FrameSubjectAnalysis] = [
-            subject_analyzer.analyze(seg_frames[idx]) for idx in key_indices
-        ]
+        key_rgbs = [seg_frames[idx] for idx in key_indices]
+        analyses: list[FrameSubjectAnalysis] = _analyze_frames_batch(
+            subject_analyzer, key_rgbs, batch_size=batch_cap
+        )
         matched_analyses = [a for a in analyses if a.matches_profile(sel)]
         if not matched_analyses:
             return None
@@ -552,18 +616,43 @@ def run_gif_pipeline(
         and len(clips) > 1
     )
 
+    def _drain_completed_futures(
+        in_flight: dict[Future[ExportedGifCandidate], int],
+        results_by_order: dict[int, ExportedGifCandidate],
+        *,
+        wait_all: bool,
+        total_hint: int,
+    ) -> None:
+        if not in_flight:
+            return
+        if wait_all:
+            done_set, _ = wait(list(in_flight.keys()))
+        else:
+            done_set, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+        for fut in done_set:
+            order_id = in_flight.pop(fut)
+            results_by_order[order_id] = fut.result()
+            done_cnt = len(results_by_order)
+            tracker.update(
+                "gif_encode",
+                done_cnt,
+                max(done_cnt, total_hint),
+                message=f"已完成动图编码 {done_cnt}/{max(done_cnt, total_hint)}",
+            )
+
     if rank_before_encode:
         ranked_segments: list[_RankedGifSegment] = []
-        for clip in clips:
-            decoded_frames = list(
-                iter_video_frames(
-                    metadata.path,
-                    start_sec=clip.start_sec,
-                    end_sec=clip.end_sec,
-                    sample_fps=float(exp.gif_fps),
-                )
-            )
+        clip_windows = [(c.start_sec, c.end_sec) for c in clips]
+        total_clips = max(1, len(clips))
+        for clip_done_idx, (clip_idx, decoded_frames) in enumerate(
+            iter_video_clip_segments(
+                metadata.path, clip_windows, sample_fps=float(exp.gif_fps)
+            ),
+            start=1,
+        ):
+            clip = clips[clip_idx]
             if len(decoded_frames) < 2:
+                tracker.update("ai_analyze", clip_done_idx, total_clips, message=f"评估片段 {clip_done_idx}/{total_clips}")
                 continue
             raw_frames = [f.rgb for f in decoded_frames]
             raw_timestamps = [f.timestamp_sec for f in decoded_frames]
@@ -626,6 +715,12 @@ def run_gif_pipeline(
                         front_face_score=face_score,
                     )
                 )
+            tracker.update(
+                "ai_analyze",
+                clip_done_idx,
+                total_clips,
+                message=f"已评分 {clip_done_idx}/{total_clips} 段（候选 {len(ranked_segments)} 个）",
+            )
 
         def _gif_rank_key(seg: _RankedGifSegment) -> float:
             expr = seg.expression_score
@@ -655,117 +750,293 @@ def run_gif_pipeline(
             ranked_segments = ranked_segments[:max_exports]
             ranked_segments.sort(key=lambda seg: seg.start_sec)
 
-        for seg in ranked_segments:
-            re_decoded = list(
-                iter_video_frames(
-                    metadata.path,
-                    start_sec=seg.start_sec,
-                    end_sec=seg.end_sec,
-                    sample_fps=float(exp.gif_fps),
-                )
-            )
-            if len(re_decoded) < 2:
-                continue
-            re_frames = [f.rgb for f in re_decoded]
-            re_timestamps = [f.timestamp_sec for f in re_decoded]
-            exported_items.append(
-                _encode_segment(
-                    seg.scene_index,
-                    re_frames,
-                    re_timestamps,
-                    seg.start_sec,
-                    seg.end_sec,
-                    seg.frame_detections,
-                    seg.primary_subject,
-                    seg.matched_subjects,
-                    seg.expression_score,
-                    seg.subtitle_eval,
-                )
-            )
-    else:
-        for clip in clips:
-            if max_exports is not None and len(exported_items) >= max_exports:
-                break
+        tracker.update(
+            "ai_analyze",
+            total_clips,
+            total_clips,
+            message=f"精选 Top-{len(ranked_segments)} 片段，开始并发编码",
+            force=True,
+        )
+        seg_windows = [(seg.start_sec, seg.end_sec) for seg in ranked_segments]
+        total_encode = len(ranked_segments)
+        results_by_order: dict[int, ExportedGifCandidate] = {}
 
-            decoded_frames = list(
-                iter_video_frames(
-                    metadata.path,
-                    start_sec=clip.start_sec,
-                    end_sec=clip.end_sec,
-                    sample_fps=float(exp.gif_fps),
-                )
-            )
-            if len(decoded_frames) < 2:
-                continue
-
-            raw_frames = [f.rgb for f in decoded_frames]
-            raw_timestamps = [f.timestamp_sec for f in decoded_frames]
-
-            # 帧级硬切二次守门：自动选段模式下若片段内仍暗藏硬切，当场劈开成纯净单镜头子段
-            if single_clip:
-                pure_segments = [(raw_frames, raw_timestamps)]
-            else:
-                pure_segments = split_frames_on_hard_cuts(
-                    raw_frames,
-                    raw_timestamps,
-                    trim_edge_frames=1,
-                    min_frames=min_sub_frames,
-                )
-
-            for seg_frames, seg_timestamps in pure_segments:
-                if max_exports is not None and len(exported_items) >= max_exports:
-                    break
-                if len(seg_frames) < 2:
-                    continue
-
-                evaluated_clip_count += 1
-                seg_start_sec = seg_timestamps[0]
-                seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
-
-                frame_detections: Sequence[Sequence[SubjectDetection]] | None = None
-                clip_primary_subject: str | None = None
-                clip_matched_subjects: tuple[str, ...] = ()
-                clip_expression: ExpressionScore | None = None
-
-                if subject_analyzer is not None:
-                    ai_res = _analyze_segment_ai(seg_frames)
-                    if ai_res is None:
-                        subject_filtered_count += 1
-                        continue
-                    (
-                        frame_detections,
-                        clip_primary_subject,
-                        clip_matched_subjects,
-                        clip_expression,
-                        _has_face,
-                        _face_score,
-                    ) = ai_res
-
-                clip_sub = _eval_segment_subtitle(
-                    seg_start_sec, seg_end_sec, seg_frames, frame_detections, clip_expression
-                )
-                if (
-                    clip_sub is not None
-                    and sel.subtitle_strict_filter
-                    and not clip_sub.passed_strict_filter
+        if effective_workers > 1 and total_encode > 1:
+            in_flight: dict[Future[ExportedGifCandidate], int] = {}
+            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                for seg_idx, re_decoded in iter_video_clip_segments(
+                    metadata.path, seg_windows, sample_fps=float(exp.gif_fps)
                 ):
-                    subtitle_filtered_count += 1
+                    if len(re_decoded) < 2:
+                        continue
+                    seg = ranked_segments[seg_idx]
+                    re_frames = [f.rgb for f in re_decoded]
+                    re_timestamps = [f.timestamp_sec for f in re_decoded]
+                    fname = _reserve_file_name(seg.scene_index, seg.start_sec, seg.end_sec)
+                    fut = pool.submit(
+                        _encode_segment,
+                        fname,
+                        seg.scene_index,
+                        re_frames,
+                        re_timestamps,
+                        seg.start_sec,
+                        seg.end_sec,
+                        seg.frame_detections,
+                        seg.primary_subject,
+                        seg.matched_subjects,
+                        seg.expression_score,
+                        seg.subtitle_eval,
+                    )
+                    in_flight[fut] = seg_idx
+                    if len(in_flight) >= effective_workers:
+                        _drain_completed_futures(
+                            in_flight,
+                            results_by_order,
+                            wait_all=False,
+                            total_hint=total_encode,
+                        )
+                _drain_completed_futures(
+                    in_flight,
+                    results_by_order,
+                    wait_all=True,
+                    total_hint=total_encode,
+                )
+            exported_items = [results_by_order[k] for k in sorted(results_by_order)]
+        else:
+            for seg_idx, re_decoded in iter_video_clip_segments(
+                metadata.path, seg_windows, sample_fps=float(exp.gif_fps)
+            ):
+                if len(re_decoded) < 2:
                     continue
-
+                seg = ranked_segments[seg_idx]
+                re_frames = [f.rgb for f in re_decoded]
+                re_timestamps = [f.timestamp_sec for f in re_decoded]
+                fname = _reserve_file_name(seg.scene_index, seg.start_sec, seg.end_sec)
                 exported_items.append(
                     _encode_segment(
-                        clip.scene_index,
-                        seg_frames,
-                        seg_timestamps,
-                        seg_start_sec,
-                        seg_end_sec,
-                        frame_detections,
-                        clip_primary_subject,
-                        clip_matched_subjects,
-                        clip_expression,
-                        clip_sub,
+                        fname,
+                        seg.scene_index,
+                        re_frames,
+                        re_timestamps,
+                        seg.start_sec,
+                        seg.end_sec,
+                        seg.frame_detections,
+                        seg.primary_subject,
+                        seg.matched_subjects,
+                        seg.expression_score,
+                        seg.subtitle_eval,
                     )
                 )
+                tracker.update(
+                    "gif_encode",
+                    len(exported_items),
+                    max(1, total_encode),
+                    message=f"已完成动图编码 {len(exported_items)}/{total_encode}",
+                )
+    else:
+        clip_windows = [(c.start_sec, c.end_sec) for c in clips]
+        total_clips = max(1, len(clips))
+        target_hint = max_exports if max_exports is not None else total_clips
+        use_pool = effective_workers > 1 and (max_exports is None or max_exports > 1) and len(clips) > 1
+
+        if use_pool:
+            results_by_order = {}
+            in_flight = {}
+            submitted_order = 0
+            stop_submitting = False
+            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                for clip_done_idx, (clip_idx, decoded_frames) in enumerate(
+                    iter_video_clip_segments(
+                        metadata.path, clip_windows, sample_fps=float(exp.gif_fps)
+                    ),
+                    start=1,
+                ):
+                    if stop_submitting:
+                        break
+                    clip = clips[clip_idx]
+                    if len(decoded_frames) < 2:
+                        tracker.update("ai_analyze", clip_done_idx, total_clips, message=f"处理片段 {clip_done_idx}/{total_clips}")
+                        continue
+
+                    raw_frames = [f.rgb for f in decoded_frames]
+                    raw_timestamps = [f.timestamp_sec for f in decoded_frames]
+                    if single_clip:
+                        pure_segments = [(raw_frames, raw_timestamps)]
+                    else:
+                        pure_segments = split_frames_on_hard_cuts(
+                            raw_frames,
+                            raw_timestamps,
+                            trim_edge_frames=1,
+                            min_frames=min_sub_frames,
+                        )
+
+                    for seg_frames, seg_timestamps in pure_segments:
+                        if max_exports is not None and submitted_order >= max_exports:
+                            stop_submitting = True
+                            break
+                        if len(seg_frames) < 2:
+                            continue
+
+                        evaluated_clip_count += 1
+                        seg_start_sec = seg_timestamps[0]
+                        seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
+
+                        frame_detections: Sequence[Sequence[SubjectDetection]] | None = None
+                        clip_primary_subject: str | None = None
+                        clip_matched_subjects: tuple[str, ...] = ()
+                        clip_expression: ExpressionScore | None = None
+
+                        if subject_analyzer is not None:
+                            ai_res = _analyze_segment_ai(seg_frames)
+                            if ai_res is None:
+                                subject_filtered_count += 1
+                                continue
+                            (
+                                frame_detections,
+                                clip_primary_subject,
+                                clip_matched_subjects,
+                                clip_expression,
+                                _has_face,
+                                _face_score,
+                            ) = ai_res
+
+                        clip_sub = _eval_segment_subtitle(
+                            seg_start_sec, seg_end_sec, seg_frames, frame_detections, clip_expression
+                        )
+                        if (
+                            clip_sub is not None
+                            and sel.subtitle_strict_filter
+                            and not clip_sub.passed_strict_filter
+                        ):
+                            subtitle_filtered_count += 1
+                            continue
+
+                        fname = _reserve_file_name(clip.scene_index, seg_start_sec, seg_end_sec)
+                        fut = pool.submit(
+                            _encode_segment,
+                            fname,
+                            clip.scene_index,
+                            seg_frames,
+                            seg_timestamps,
+                            seg_start_sec,
+                            seg_end_sec,
+                            frame_detections,
+                            clip_primary_subject,
+                            clip_matched_subjects,
+                            clip_expression,
+                            clip_sub,
+                        )
+                        in_flight[fut] = submitted_order
+                        submitted_order += 1
+                        if len(in_flight) >= effective_workers:
+                            _drain_completed_futures(
+                                in_flight,
+                                results_by_order,
+                                wait_all=False,
+                                total_hint=target_hint,
+                            )
+                    tracker.update(
+                        "ai_analyze",
+                        clip_done_idx,
+                        total_clips,
+                        message=f"已分析 {clip_done_idx}/{total_clips} 段，已编码 {len(results_by_order)} 个",
+                    )
+
+                _drain_completed_futures(
+                    in_flight,
+                    results_by_order,
+                    wait_all=True,
+                    total_hint=max(1, submitted_order),
+                )
+            exported_items = [results_by_order[k] for k in sorted(results_by_order)]
+        else:
+            for clip_done_idx, (clip_idx, decoded_frames) in enumerate(
+                iter_video_clip_segments(
+                    metadata.path, clip_windows, sample_fps=float(exp.gif_fps)
+                ),
+                start=1,
+            ):
+                if max_exports is not None and len(exported_items) >= max_exports:
+                    break
+                clip = clips[clip_idx]
+                if len(decoded_frames) < 2:
+                    continue
+
+                raw_frames = [f.rgb for f in decoded_frames]
+                raw_timestamps = [f.timestamp_sec for f in decoded_frames]
+                if single_clip:
+                    pure_segments = [(raw_frames, raw_timestamps)]
+                else:
+                    pure_segments = split_frames_on_hard_cuts(
+                        raw_frames,
+                        raw_timestamps,
+                        trim_edge_frames=1,
+                        min_frames=min_sub_frames,
+                    )
+
+                for seg_frames, seg_timestamps in pure_segments:
+                    if max_exports is not None and len(exported_items) >= max_exports:
+                        break
+                    if len(seg_frames) < 2:
+                        continue
+
+                    evaluated_clip_count += 1
+                    seg_start_sec = seg_timestamps[0]
+                    seg_end_sec = seg_timestamps[-1] + (1.0 / max(1.0, float(exp.gif_fps)))
+
+                    frame_detections = None
+                    clip_primary_subject = None
+                    clip_matched_subjects = ()
+                    clip_expression = None
+
+                    if subject_analyzer is not None:
+                        ai_res = _analyze_segment_ai(seg_frames)
+                        if ai_res is None:
+                            subject_filtered_count += 1
+                            continue
+                        (
+                            frame_detections,
+                            clip_primary_subject,
+                            clip_matched_subjects,
+                            clip_expression,
+                            _has_face,
+                            _face_score,
+                        ) = ai_res
+
+                    clip_sub = _eval_segment_subtitle(
+                        seg_start_sec, seg_end_sec, seg_frames, frame_detections, clip_expression
+                    )
+                    if (
+                        clip_sub is not None
+                        and sel.subtitle_strict_filter
+                        and not clip_sub.passed_strict_filter
+                    ):
+                        subtitle_filtered_count += 1
+                        continue
+
+                    fname = _reserve_file_name(clip.scene_index, seg_start_sec, seg_end_sec)
+                    exported_items.append(
+                        _encode_segment(
+                            fname,
+                            clip.scene_index,
+                            seg_frames,
+                            seg_timestamps,
+                            seg_start_sec,
+                            seg_end_sec,
+                            frame_detections,
+                            clip_primary_subject,
+                            clip_matched_subjects,
+                            clip_expression,
+                            clip_sub,
+                        )
+                    )
+                    tracker.update(
+                        "gif_encode",
+                        len(exported_items),
+                        max(len(exported_items), target_hint),
+                        message=f"已完成动图编码 {len(exported_items)} 个",
+                    )
+                tracker.update("ai_analyze", clip_done_idx, total_clips, message=f"已处理 {clip_done_idx}/{total_clips} 段")
 
     manifest_path: Path | None = (target_dir / "gif_manifest.json") if write_manifest else None
     report = GifPipelineReport(
@@ -798,4 +1069,5 @@ def run_gif_pipeline(
         report.exported_count,
         target_dir,
     )
+    tracker.finish(f"动图提取完成，共导出 {report.exported_count} 个")
     return report

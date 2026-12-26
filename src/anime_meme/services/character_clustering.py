@@ -33,6 +33,7 @@ from anime_meme.core.cropping import (
 )
 from anime_meme.core.exceptions import ConfigError
 from anime_meme.core.logging_setup import get_logger
+from anime_meme.core.progress import ProgressCallback, ProgressTracker
 from anime_meme.core.subject import BoundingBox, SubjectDetection
 from anime_meme.storage.database import LibraryStore
 from anime_meme.storage.models import AssetKind, AssetQuery, AssetRecord
@@ -217,6 +218,38 @@ def _next_character_seq(store: LibraryStore) -> int:
     return max_num + 1
 
 
+def _extract_embeddings_batched(
+    extractor: CharacterFeatureExtractorProtocol,
+    patches: list[np.ndarray],
+    *,
+    batch_size: int = 8,
+    tracker: ProgressTracker | None = None,
+    stage: str = "ccip_extract",
+) -> list[np.ndarray]:
+    """按微批提取 CCIP 角色特征向量并实时回报进度，兼容仅实现单图接口的 Mock 提取器。"""
+    if not patches:
+        return []
+    batch_fn = getattr(extractor, "extract_embeddings_batch", None)
+    total = len(patches)
+    step = max(1, int(batch_size))
+    out: list[np.ndarray] = []
+
+    for start in range(0, total, step):
+        chunk = patches[start : start + step]
+        if callable(batch_fn):
+            out.extend(batch_fn(chunk, batch_size=step))
+        else:
+            out.extend(extractor.extract_embedding(p) for p in chunk)
+        if tracker is not None:
+            tracker.update(
+                stage,
+                min(total, start + len(chunk)),
+                total,
+                message=f"已提取 {min(total, start + len(chunk))}/{total} 张人物特征",
+            )
+    return out
+
+
 def cluster_library_characters(
     store: LibraryStore,
     extractor: CharacterFeatureExtractorProtocol,
@@ -225,8 +258,19 @@ def cluster_library_characters(
     min_cluster_size: int = 2,
     video_name_contains: str | None = None,
     only_unassigned: bool = False,
+    batch_size: int = 8,
+    progress_callback: ProgressCallback | None = None,
 ) -> CharacterClusteringReport:
     """对 SQLite 素材库内的人物素材执行 CCIP 无监督角色聚类并写入 ``characters`` 表。"""
+    tracker = ProgressTracker(
+        progress_callback,
+        stage_weights=(
+            ("load_patches", "加载人物裁剪图", 0.20),
+            ("ccip_extract", "CCIP 微批特征提取", 0.65),
+            ("clustering", "凝聚层次聚类与入库", 0.15),
+        ),
+    )
+    tracker.update("load_patches", 0, 1, message="正在检索人物素材...", force=True)
     eff_threshold = (
         float(threshold) if threshold is not None else float(extractor.default_threshold)
     )
@@ -241,9 +285,10 @@ def cluster_library_characters(
     skipped_non_human = 0
     skipped_missing = 0
     candidates: list[AssetRecord] = []
-    embeddings_list: list[np.ndarray] = []
+    patches: list[np.ndarray] = []
+    total_rows = len(all_assets)
 
-    for asset in all_assets:
+    for idx_a, asset in enumerate(all_assets, start=1):
         if only_unassigned and asset.character_id is not None:
             continue
         if not _is_human_cluster_candidate(asset):
@@ -253,11 +298,12 @@ def cluster_library_characters(
         if patch is None:
             skipped_missing += 1
             continue
-        emb = extractor.extract_embedding(patch)
         candidates.append(asset)
-        embeddings_list.append(emb)
+        patches.append(patch)
+        tracker.update("load_patches", idx_a, max(1, total_rows), message=f"已准备 {len(patches)} 张人物图")
 
     if not candidates:
+        tracker.finish("没有可聚类的人物素材")
         return CharacterClusteringReport(
             threshold=eff_threshold,
             min_cluster_size=min_cluster_size,
@@ -268,6 +314,15 @@ def cluster_library_characters(
             clusters=(),
         )
 
+    embeddings_list = _extract_embeddings_batched(
+        extractor,
+        patches,
+        batch_size=batch_size,
+        tracker=tracker,
+        stage="ccip_extract",
+    )
+
+    tracker.update("clustering", 0, 2, message="正在计算角色距离矩阵与凝聚聚类...", force=True)
     emb_matrix = np.stack(embeddings_list, axis=0).astype(np.float32)
     dist_matrix = extractor.compute_distance_matrix(emb_matrix)
     raw_clusters = cluster_character_embeddings(
@@ -275,6 +330,7 @@ def cluster_library_characters(
         threshold=eff_threshold,
         min_cluster_size=min_cluster_size,
     )
+    tracker.update("clustering", 1, 2, message=f"聚出 {len(raw_clusters)} 位角色，正在写入数据库...", force=True)
 
     seq = _next_character_seq(store) if only_unassigned else 1
     assigned_count = 0
@@ -314,6 +370,7 @@ def cluster_library_characters(
         len(summaries),
         unassigned,
     )
+    tracker.finish(f"角色聚类完成，识别 {len(summaries)} 位角色")
     return CharacterClusteringReport(
         threshold=eff_threshold,
         min_cluster_size=min_cluster_size,
@@ -335,8 +392,19 @@ def match_library_character_by_reference(
     threshold: float | None = None,
     video_name_contains: str | None = None,
     replace_existing: bool = False,
+    batch_size: int = 8,
+    progress_callback: ProgressCallback | None = None,
 ) -> ReferenceMatchReport:
     """给定 1 张角色参考图与角色名字，用 CCIP 将素材库内所有同角色素材一键归类命名。"""
+    tracker = ProgressTracker(
+        progress_callback,
+        stage_weights=(
+            ("load_patches", "加载参考图与素材", 0.20),
+            ("ccip_extract", "CCIP 微批特征比对", 0.65),
+            ("assign", "归类写入素材库", 0.15),
+        ),
+    )
+    tracker.update("load_patches", 0, 1, message="正在读取参考图与人物素材...", force=True)
     ref_path = Path(reference_image_path)
     clean_name = character_name.strip()
     if not clean_name:
@@ -351,7 +419,6 @@ def match_library_character_by_reference(
     eff_threshold = (
         float(threshold) if threshold is not None else float(extractor.default_threshold)
     )
-    ref_emb = extractor.extract_embedding(ref_rgb)
 
     all_assets = store.query_assets(
         AssetQuery(
@@ -362,15 +429,17 @@ def match_library_character_by_reference(
     )
 
     candidates: list[AssetRecord] = []
-    emb_rows: list[np.ndarray] = [ref_emb]
-    for asset in all_assets:
+    patches: list[np.ndarray] = [ref_rgb]
+    total_rows = len(all_assets)
+    for idx_a, asset in enumerate(all_assets, start=1):
         if not _is_human_cluster_candidate(asset):
             continue
         patch = _load_asset_character_patch(asset)
         if patch is None:
             continue
         candidates.append(asset)
-        emb_rows.append(extractor.extract_embedding(patch))
+        patches.append(patch)
+        tracker.update("load_patches", idx_a, max(1, total_rows), message=f"已准备 {len(candidates)} 张人物图")
 
     # 复用已有同名角色或显式指定 character_id，否则自动分配新编号
     resolved_cid = character_id.strip() if character_id else None
@@ -397,6 +466,7 @@ def match_library_character_by_reference(
             store.unassign_assets_character([a.asset_id for a in old_members])
 
     if not candidates:
+        tracker.finish("没有可比对的人物素材")
         return ReferenceMatchReport(
             character_id=resolved_cid,
             display_name=clean_name,
@@ -407,6 +477,15 @@ def match_library_character_by_reference(
             matched_distances=(),
             sample_files=(),
         )
+
+    emb_rows = _extract_embeddings_batched(
+        extractor,
+        patches,
+        batch_size=batch_size,
+        tracker=tracker,
+        stage="ccip_extract",
+    )
+    tracker.update("assign", 0, 1, message="正在计算角色距离并归类...", force=True)
 
     all_embs = np.stack(emb_rows, axis=0).astype(np.float32)
     dist_matrix = extractor.compute_distance_matrix(all_embs)
@@ -431,6 +510,7 @@ def match_library_character_by_reference(
         len(matched_pairs),
         eff_threshold,
     )
+    tracker.finish(f"参考图认人完成，命中 {len(matched_pairs)} 条素材")
     return ReferenceMatchReport(
         character_id=resolved_cid,
         display_name=clean_name,

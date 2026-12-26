@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 5B（可视化素材库与角色交互工作台 + 跨平台自定义 FFmpeg 路径设置）已完成**（分支 `ai/phase5b-library-and-ffmpeg`），待审查合并与桌面真机体验后推进 **Phase 6（底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间）**
+- **当前阶段**：**Phase 6（底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间）已完成**（分支 `ai/phase6-performance-and-eta`），待审查合并与桌面真机体验后推进 **Phase 7（Release 发布准备、帮助/关于/更新检查与多平台打包分发）**
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #17 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #18 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -25,7 +25,8 @@
 - [x] Phase 4C-2 跨镜头动漫角色聚类（CCIP ONNX）与按人物名称筛选（PR #15 已合并）：零新增 Python 依赖；在 `registry.py` 注册开源模型 `ccip`（`deepghs/ccip_onnx` 的 `ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；新增 `src/anime_meme/core/anime_ai/ccip.py`（384×384 ImageNet 预处理、`CcipOnnxExtractor` 特征提取与 `model_metrics.onnx`/余弦距离矩阵、纯 NumPy 平均连接凝聚层次聚类 UPGMA）与 `src/anime_meme/services/character_clustering.py`（严格跳过纯动物与风景，支持全自动无监督聚类 `cluster_library_characters` 与单张参考图定向认人 `match_library_character_by_reference`，并写入 SQLite `characters` 表）；CLI 新增 `library cluster-characters` 与 `library match-character`，打通按人物名称筛选全集静图与动图，全量 132 项测试 0 警告通过
 - [x] Phase 5A PySide6 跨平台桌面 GUI 工作台（PR #16 已合并）：`pyproject.toml` 新增可选 `gui = ["PySide6>=6.7"]` 组与 `anime-meme-gui` 桌面入口（`core/` 始终保持纯 Python 严禁导入 `PySide6`）；新增 `src/anime_meme/ui/`（纯 Python 状态与配置映射 `state.py`、通用后台 `QThread` 与实时日志桥接 `workers.py`、支持拖放视频与自动扫描 MKV 多轨内嵌字幕及同目录外挂字幕的「视频提取工作台」`extract_tab.py`、展示环境与 4 个内置模型一键后台下载的「环境与模型管理」`models_tab.py` 及主窗口 `main_window.py` / `app.py`）；同步落定用户真机反馈 4 项交互优化（勾选「全部」自动联动人物/动物/风景三项、新增表情夸张度 `ExpressionPreset.UNLIMITED`「不区分」模式、未检测到字幕时字幕筛选栏自动置灰并默认按无字幕处理、以及「清空全部非必选项」一键按钮），全量 137 项测试 0 警告通过（含 PySide6 offscreen 冒烟测试）
 - [x] Phase 5A 动图主体精细化（PR #17 已合并）：动态表情包全链路禁用风景（`scenery`）主体——GUI 切换动图模式时自动隐藏风景复选框且「全部」仅联动人物+动物，`ExtractTaskSpec`、`run_gif_pipeline()` 与 CLI `extract-gif` 显式拒绝 `scenery` 并将 `all` 自动收窄为 `(human, animal)`（静态表情包保持四项多选不变），全量 138 项测试 0 警告通过
-- [x] Phase 5B 可视化素材库与角色交互工作台 + 自定义 FFmpeg 路径设置（分支 `ai/phase5b-library-and-ffmpeg`）：新增纯 Python 跨平台用户偏好持久化 `src/anime_meme/core/user_settings.py` 与统一 FFmpeg 解析/校验 `src/anime_meme/core/ffmpeg_utils.py`（全面接入环境自检、动图编码与内嵌字幕抽取，Linux 零配置自动使用系统 `ffmpeg`，Windows / macOS 可在「环境与模型管理」页选择并持久化自定义路径）；新增纯 Python 素材库状态与重裁封装 `src/anime_meme/ui/library_state.py` 及 PySide6「素材库与角色工作台」`src/anime_meme/ui/library_tab.py`（替换占位页，实现缩略图网格、静态高清与 `QMovie` 动态 GIF 实时循环播放、安全释放句柄防 Windows 文件锁、多维筛选栏、单图/动图秒级重裁预览、CCIP 全库自动聚类与参考图定向认人、角色改名/多选合并聚类（支持单击勾选 + Shift 区间连选 + 原子批量合并）/删除/清空分组/移出误分素材及持久选中态修复、批量导出/软删除/恢复，并与提取工作台自动入库联动刷新），全量 144 项测试 0 警告通过
+- [x] Phase 5B 可视化素材库与角色交互工作台 + 自定义 FFmpeg 路径设置（PR #18 已合并）：新增纯 Python 跨平台用户偏好持久化 `src/anime_meme/core/user_settings.py` 与统一 FFmpeg 解析/校验 `src/anime_meme/core/ffmpeg_utils.py`（全面接入环境自检、动图编码与内嵌字幕抽取，Linux 零配置自动使用系统 `ffmpeg`，Windows / macOS 可在「环境与模型管理」页选择并持久化自定义路径）；新增纯 Python 素材库状态与重裁封装 `src/anime_meme/ui/library_state.py` 及 PySide6「素材库与角色工作台」`src/anime_meme/ui/library_tab.py`（替换占位页，实现缩略图网格、静态高清与 `QMovie` 动态 GIF 实时循环播放、安全释放句柄防 Windows 文件锁、多维筛选栏、单图/动图秒级重裁预览、CCIP 全库自动聚类与参考图定向认人、角色改名/多选合并聚类（支持单击勾选 + Shift 区间连选 + 合并模式实时预览聚类首个 GIF + 原子批量合并）/删除/清空分组/移出误分素材及持久选中态修复、批量导出/软删除/恢复，并与提取工作台自动入库联动刷新），全量 144 项测试 0 警告通过
+- [x] Phase 6 底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间（分支 `ai/phase6-performance-and-eta`）：新增纯 Python 统一进度引擎 `src/anime_meme/core/progress.py`（多阶段加权 `0%~100%` 单调进度 + EWMA 平滑 ETA 剩余时间估算 + 回调节流），全面接入静图/动图流水线、CCIP 角色聚类/参考图认人与桌面 GUI 真实百分比进度条；升级 ONNX Runtime 图算子融合优化（`ORT_ENABLE_ALL`）与动态 Batch 自动探测，为 YOLO / WD-Tagger（含万级标签向量化后处理）/ CCIP / 主体分析器补齐 `batch_size=8` 微批推理与固定 Batch=1 平滑降级；新增单容器连续抽段 `iter_video_clip_segments()`（减少重复 `av.open()` 并复用重叠滑窗已解码帧）与动图有界并发 FFmpeg 编码池（`ThreadPoolExecutor` + 严格在飞片段上限防 OOM + 时间线保序输出）；素材库网格升级后台异步 `ThumbnailLoaderWorker` + LRU 缓存池（切筛选自动取消旧批次零卡顿）；新增一键性能基准测试脚本 `scripts/benchmark_pipeline.py`，全量 147 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
@@ -41,18 +42,14 @@
 - **跨镜头动漫角色聚类方案（Phase 4C-2）**：零新增 Python 依赖，注册 `deepghs/ccip_onnx`（`ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；纯 NumPy 实现 UPGMA 平均连接凝聚层次聚类，严格仅对人物素材提取单人裁剪特征（自动跳过动物与纯风景），同时提供「无监督自动聚类 + 改名/合并」与「单张参考图一键定向认人」双模式。
 - **跨平台桌面 GUI 架构方案（Phase 5A）**：`PySide6>=6.7`（LGPL-3.0）置于 `pyproject.toml` 的 `gui` 可选组，保持三端无头 CI 轻量且稳定；`ui/state.py` 维持纯 Python 便于跨平台全量单测；耗时视频提取、字幕轨探测与模型下载全部在 `QThread` 后台线程执行并通过 `QtLogHandler` 信号槽实时推送日志，确保主界面永不卡死。
 - **素材库浏览器与自定义 FFmpeg 持久化方案（Phase 5B）**：采用 Qt 原生 `QListWidget (IconMode)` 缩略图网格 + `QMovie` 动图播放器（避免引入重型 WebEngine），切换选中项、删除或关闭窗口前主动停止并释放 `QMovie` 句柄防止 Windows 文件锁；FFmpeg 解析按 `显式参数 > 运行期设置 > ANIME_MEME_FFMPEG 环境变量 > 跨平台 settings.json > 系统 PATH` 统一收口，兼顾 Linux 零配置与 Windows/macOS 便携版 FFmpeg。
+- **底层性能优化与进度/ETA 方案（Phase 6）**：纯 Python `ProgressTracker` 采用阶段权重 + EWMA 平滑速率估算 ETA；ONNX 推理开启 `ORT_ENABLE_ALL` 与 `batch_size=8` 微批（动态 Batch 自动探测 + 固定 Batch=1 无感退回），WD-Tagger 预计算通用标签布尔掩码实现向量化解码；GIF 编码使用 `ThreadPoolExecutor` 调度有界数量独立 FFmpeg 子进程（避开 GIL 且无跨进程序列化开销、严格在飞上限防 OOM 并按时间线保序汇总），配合 `iter_video_clip_segments` 单容器复用重叠滑窗帧；素材库缩略图改由独立后台 `QThread` 生成 `QImage` 分批回填并配 LRU 缓存。
 
 ## 开发环境与待确认项
 - [x] 主力操作系统与显卡型号：Arch Linux x86_64（KDE Plasma 6 Wayland，1.25x 缩放）、Intel Core i9-13900HX、NVIDIA GeForce RTX 4060 Laptop GPU（独显，驱动 620.85.02）+ Intel UHD（核显）、32 GB 内存（后续可按需在本机 `.venv` 选用 `onnxruntime-gpu` 开启 CUDA 加速，同时保持 CPU 保底）
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一阶段路线（Phase 6 → Phase 7，已纳入用户规划）
-1. **Phase 6 — 底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间**：
-   - 在核心抽取/选段/推理/编码流水线接入统一进度回调 `progress_callback(stage, current, total)` 与滑动平均 **ETA 剩余时间估算**，驱动界面真实百分比进度条；
-   - **ONNX 批量推理（Batch=8/16）** 与 GPU 加速（CUDA / DirectML / CoreML）吞吐优化；
-   - **GIF 有界多进程并发 FFmpeg 编码**与视频解码/Seek 减冗余（可选硬件解码 NVDEC / VAAPI / VideoToolbox / D3D11VA）；
-   - GUI 异步缩略图缓存池与端到端性能基准测试脚本（Benchmark）。
-2. **Phase 7 — Release 发布准备、帮助/关于/更新检查与多平台打包分发**：
+## 下一阶段路线（Phase 7，已纳入用户规划）
+1. **Phase 7 — Release 发布准备、帮助/关于/更新检查与多平台打包分发**：
    - 新增「帮助文档」「关于」（版本、开源协议、仓库致谢）页面，以及基于 GitHub Releases API 的**手动检查更新 + 可选启动自动检查更新**；
    - 跨平台二进制打包与发行版适配：Windows 安装包/便携 ZIP、macOS `.app`/`.dmg`、**Arch Linux 标准 `PKGBUILD`**、以及面向 Ubuntu / Fedora 等发行版的通用 **AppImage** 与 `.deb` / `.rpm` 构建脚本及 GitHub Actions Release 自动发布流水线。
