@@ -74,13 +74,28 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._sub_mode_combo.isEnabled() is True
         assert tab._burn_sub_cb.isEnabled() is True
 
-        # 4. 切换 GIF 模式并验证规格生成
+        # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物
+        assert tab._cb_scenery.isHidden() is False
         tab._mode_gif_rb.setChecked(True)
+        assert tab._cb_scenery.isHidden() is True
+        assert tab._cb_scenery.isChecked() is False
+        assert tab._cb_human.isChecked() is True
+        assert tab._cb_animal.isChecked() is True
+        assert tab._cb_all.isChecked() is True
         spec = tab.build_task_spec()
         assert spec.mode is ExtractMode.ANIMATED_GIF
+        assert spec.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
         assert spec.expression_preference == pytest.approx(0.85)
 
-        # 5. 验证「一键清空全部非必选项」保留必填视频/目录，其余全置为不限制
+        # 动图模式下取消动物后「全部」同步取消，再点「全部」也不会勾上风景
+        tab._cb_animal.setChecked(False)
+        assert tab._cb_all.isChecked() is False
+        assert tab.build_task_spec().subjects == (SubjectCategory.HUMAN,)
+        tab._cb_all.setChecked(True)
+        assert tab._cb_animal.isChecked() is True
+        assert tab._cb_scenery.isChecked() is False
+
+        # 5. 验证「一键清空全部非必选项」：动图模式下仅保留人物+动物，切回静图后恢复风景选项
         tab._video_edit.setText("/tmp/demo.mkv")
         tab._out_dir_edit.setText("/tmp/demo_out")
         tab._start_edit.setText("10")
@@ -88,16 +103,23 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         tab._crop_subject_cb.setChecked(True)
         tab.reset_optional_fields()
 
-        cleared = tab.build_task_spec()
-        assert cleared.video_path == "/tmp/demo.mkv"
-        assert cleared.output_dir == "/tmp/demo_out"
-        assert cleared.start_sec is None
-        assert cleared.max_exports is None
-        assert cleared.subjects == (SubjectCategory.ALL,)
-        assert cleared.expression_preset is ExpressionPreset.UNLIMITED
-        assert cleared.subtitle_mode is SubtitleMode.UNLIMITED
-        assert cleared.crop_subject is False
-        assert cleared.auto_save_db is False
+        cleared_gif = tab.build_task_spec()
+        assert cleared_gif.video_path == "/tmp/demo.mkv"
+        assert cleared_gif.output_dir == "/tmp/demo_out"
+        assert cleared_gif.start_sec is None
+        assert cleared_gif.max_exports is None
+        assert cleared_gif.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        assert cleared_gif.expression_preset is ExpressionPreset.UNLIMITED
+        assert cleared_gif.subtitle_mode is SubtitleMode.UNLIMITED
+        assert cleared_gif.crop_subject is False
+        assert cleared_gif.auto_save_db is False
+
+        # 切回静图模式：风景复选框恢复可见，且清空非必选项后主体验证为 ALL
+        tab._mode_image_rb.setChecked(True)
+        assert tab._cb_scenery.isHidden() is False
+        tab.reset_optional_fields()
+        assert tab._cb_scenery.isChecked() is True
+        assert tab.build_task_spec().subjects == (SubjectCategory.ALL,)
 
         # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型
         assert window.models_tab._table.rowCount() == len(BUILTIN_MODELS)

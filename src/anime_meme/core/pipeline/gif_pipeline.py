@@ -15,13 +15,18 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from anime_meme.core.config import AnimatedFormat, AppConfig, GifCropMode
+from anime_meme.core.config import (
+    AnimatedFormat,
+    AppConfig,
+    GifCropMode,
+    SubjectCategory,
+)
 from anime_meme.core.cropping import (
     CropTargetStrategy,
     apply_crop,
@@ -196,6 +201,23 @@ class _RankedGifSegment:
     front_face_score: float
 
 
+def _normalize_gif_subject_categories(
+    categories: tuple[SubjectCategory, ...],
+) -> tuple[SubjectCategory, ...]:
+    """校验并归一化动图主体类别：动态表情包不支持风景，ALL 自动收窄为人物+动物。"""
+    if SubjectCategory.SCENERY in categories:
+        raise ConfigError(
+            "动态表情包流水线不支持风景（scenery）主体，仅支持人物（human）与动物（animal）。"
+        )
+    if SubjectCategory.ALL in categories:
+        return (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+    deduped: list[SubjectCategory] = []
+    for cat in categories:
+        if cat not in deduped:
+            deduped.append(cat)
+    return tuple(deduped)
+
+
 def _format_gif_subtitle_summary(track: SubtitleTrack | None) -> str | None:
     """格式化动图流水线已加载软字幕轨道的可读摘要。"""
     if track is None:
@@ -268,7 +290,14 @@ def run_gif_pipeline(
     target_dir = Path(output_dir) if output_dir is not None else Path(effective_config.output_dir)
     metadata = probe_video(video_path)
 
-    sel = effective_config.selection
+    normalized_gif_subjects = _normalize_gif_subject_categories(
+        effective_config.selection.subject_categories
+    )
+    sel = (
+        replace(effective_config.selection, subject_categories=normalized_gif_subjects)
+        if normalized_gif_subjects != effective_config.selection.subject_categories
+        else effective_config.selection
+    )
     exp = effective_config.export
 
     resolved_sub_track: SubtitleTrack | None = subtitle_track

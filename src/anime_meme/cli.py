@@ -478,7 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
     gif_parser.add_argument(
         "--subjects",
         default=None,
-        help="可选高级主体覆盖（默认统一筛选 human,animal 人物与动物；如需纯风景或全部可传 scenery / all，指定后自动启用 AI）",
+        help="可选主体筛选（仅支持 human、animal 或 human,animal；传 all 自动等价于 human,animal，不支持 scenery；指定后自动启用 AI）",
     )
     gif_parser.add_argument(
         "--expression-preset",
@@ -985,13 +985,31 @@ def _handle_extract_gif(args: argparse.Namespace) -> int:
     if args.end is not None:
         selection_updates["end_sec"] = args.end
     if args.subjects is not None:
-        selection_updates["subject_categories"] = _parse_subjects_arg(args.subjects)
+        parsed_subjects = _parse_subjects_arg(args.subjects)
+        if SubjectCategory.SCENERY in parsed_subjects:
+            raise ConfigError(
+                "动态表情包（extract-gif）不支持风景（scenery）主体，请选择 human 和/或 animal。"
+            )
+        if SubjectCategory.ALL in parsed_subjects:
+            parsed_subjects = (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        selection_updates["subject_categories"] = parsed_subjects
     elif args.config is None:
         # 动图默认统一筛选人物与动物（Option A），不割裂人宠互动场景，保留 --subjects 供高级覆盖
         selection_updates["subject_categories"] = (
             SubjectCategory.HUMAN,
             SubjectCategory.ANIMAL,
         )
+    else:
+        cfg_subjects = config.selection.subject_categories
+        if SubjectCategory.SCENERY in cfg_subjects:
+            raise ConfigError(
+                "动态表情包（extract-gif）不支持风景（scenery）主体，请调整配置文件中的 subject_categories。"
+            )
+        if SubjectCategory.ALL in cfg_subjects:
+            selection_updates["subject_categories"] = (
+                SubjectCategory.HUMAN,
+                SubjectCategory.ANIMAL,
+            )
     if args.expression_preset is not None:
         preset_enum = ExpressionPreset(args.expression_preset)
         selection_updates["expression_preset"] = preset_enum

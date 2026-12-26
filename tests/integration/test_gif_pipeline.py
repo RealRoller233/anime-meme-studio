@@ -22,6 +22,7 @@ from anime_meme.core.config import (
     SubjectCategory,
     SubtitleMode,
 )
+from anime_meme.core.exceptions import ConfigError
 from anime_meme.core.pipeline import run_gif_pipeline
 from anime_meme.core.subject import (
     BoundingBox,
@@ -373,3 +374,61 @@ def test_gif_pipeline_subtitle_special_priority_vs_no_subtitle(tmp_path: Path) -
     assert rep_no_sub.items[0].start_sec >= 1.90
     assert rep_no_sub.items[0].subtitle is not None
     assert rep_no_sub.items[0].subtitle["presence"]["has_subtitle"] is False
+
+
+def test_gif_pipeline_and_cli_reject_scenery_and_narrow_all_subject(
+    tmp_path: Path,
+) -> None:
+    """验证动图流水线与 CLI extract-gif 显式拒绝风景主体，且 ALL 自动排除纯风景。"""
+    video_path = _create_waving_action_video(tmp_path / "no_scenery.mp4", duration_sec=2)
+
+    # 1. 核心流水线拒绝 SCENERY
+    scenery_cfg = AppConfig(
+        selection=SelectionProfile(subject_categories=(SubjectCategory.SCENERY,))
+    )
+    with pytest.raises(ConfigError, match="风景"):
+        run_gif_pipeline(video_path, config=scenery_cfg, output_dir=tmp_path / "out_scenery")
+
+    # 2. CLI extract-gif --subjects scenery 返回非零退出码
+    exit_code = cli_main(
+        [
+            "extract-gif",
+            str(video_path),
+            "-o",
+            str(tmp_path / "cli_scenery"),
+            "--subjects",
+            "scenery",
+            "--log-level",
+            "WARNING",
+        ]
+    )
+    assert exit_code != 0
+
+    # 3. 传入 ALL 时自动收窄为 (HUMAN, ANIMAL)，纯风景帧被过滤掉不会导出
+    class _SceneryOnlyAnalyzer:
+        def analyze(self, rgb: np.ndarray) -> FrameSubjectAnalysis:
+            return FrameSubjectAnalysis(
+                primary_category=SubjectCategory.SCENERY,
+                matched_categories=(SubjectCategory.SCENERY,),
+                has_front_face=False,
+                front_face_score=0.0,
+                detections=(),
+            )
+
+    all_cfg = AppConfig(
+        selection=SelectionProfile(subject_categories=(SubjectCategory.ALL,)),
+        export=MediaExportProfile(
+            animated_format=AnimatedFormat.GIF,
+            gif_fps=8,
+            gif_max_duration_sec=2.0,
+        ),
+    )
+    rep = run_gif_pipeline(
+        video_path,
+        config=all_cfg,
+        output_dir=tmp_path / "out_all_scenery",
+        subject_analyzer=_SceneryOnlyAnalyzer(),
+        single_clip=True,
+    )
+    assert rep.exported_count == 0
+    assert rep.subject_filtered_count >= 1

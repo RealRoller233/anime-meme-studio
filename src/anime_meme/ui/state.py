@@ -115,7 +115,11 @@ class ExtractTaskSpec:
         if not self.output_dir.strip():
             raise ConfigError("请指定导出输出目录。")
         if not self.subjects:
+            if self.mode is ExtractMode.ANIMATED_GIF:
+                raise ConfigError("请至少勾选一个动态表情包主体类别（人物 / 动物 / 全部）。")
             raise ConfigError("请至少勾选一个素材主体类别（人物 / 动物 / 风景 / 全部）。")
+        if self.mode is ExtractMode.ANIMATED_GIF and SubjectCategory.SCENERY in self.subjects:
+            raise ConfigError("动态表情包模式不支持「风景」主体，请选择人物和/或动物。")
         if self.max_exports is not None and self.max_exports < 1:
             raise ConfigError("最大导出数量必须为正整数，或留空表示不限制。")
         if self.external_subtitle_path.strip():
@@ -133,13 +137,19 @@ class ExtractTaskSpec:
 
     def build_app_config(self) -> AppConfig:
         """将 GUI 表单规格转换为标准 ``AppConfig``（复用全部核心约束校验）。"""
+        effective_subjects = self.subjects
+        if self.mode is ExtractMode.ANIMATED_GIF:
+            if SubjectCategory.SCENERY in effective_subjects:
+                raise ConfigError("动态表情包模式不支持「风景」主体，请选择人物和/或动物。")
+            if SubjectCategory.ALL in effective_subjects:
+                effective_subjects = (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
         selection = SelectionProfile(
             expression_preset=self.expression_preset,
             expression_preference=self.expression_preference,
             subtitle_mode=self.subtitle_mode,
             subtitle_strict_filter=self.subtitle_strict,
             subtitle_max_occlusion=self.subtitle_max_occlusion,
-            subject_categories=self.subjects,
+            subject_categories=effective_subjects,
             analysis_preset=self.analysis_preset,
             start_sec=self.start_sec,
             end_sec=self.end_sec,
