@@ -158,3 +158,21 @@ def test_parse_emotion_categories_valid_and_invalid() -> None:
         parse_emotion_categories("")
     with pytest.raises(ConfigError):
         parse_emotion_categories("unknown_mood")
+
+
+def test_unlimited_expression_preset_gives_neutral_full_match() -> None:
+    """验证 ExpressionPreset.UNLIMITED（不区分）平等对待平静与颜艺，均给满分 1.0 且保留真实强度。"""
+    unlim = SelectionProfile.from_expression_preset(ExpressionPreset.UNLIMITED)
+    calm = evaluate_expression_from_tags({"expressionless": 0.92, "closed_mouth": 0.85}, unlim)
+    genga = evaluate_expression_from_tags(
+        {"shocked": 0.92, "screaming": 0.88, "wide-eyed": 0.85}, unlim
+    )
+
+    assert calm.intensity < 0.20
+    assert genga.intensity > 0.80
+    assert calm.match_score == pytest.approx(1.0)
+    assert genga.match_score == pytest.approx(1.0)
+
+    agg = aggregate_clip_expression([calm, genga], unlim)
+    assert agg.match_score == pytest.approx(1.0)
+    assert agg.dynamic_contrast > 0.65

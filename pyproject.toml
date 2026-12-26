@@ -32,9 +32,13 @@ directml = [
 ocr = [
     "rapidocr-onnxruntime>=1.4",
 ]
+gui = [
+    "PySide6>=6.7",
+]
 
 [project.scripts]
 anime-meme = "anime_meme.cli:main"
+anime-meme-gui = "anime_meme.ui.app:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

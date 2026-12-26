@@ -1,0 +1,20 @@
+"""PySide6 跨平台桌面图形界面子包。
+
+架构约束：
+- 仅本子包允许导入 ``PySide6``；``core/``、``storage/`` 与 ``services/`` 始终保持纯 Python。
+- 界面逻辑通过后台 ``QThread`` 调用核心引擎与服务，绝不阻塞主事件循环。
+"""
+
+from anime_meme.ui.state import (
+    ExtractMode,
+    ExtractTaskSpec,
+    execute_extract_task,
+    format_embedded_track_label,
+)
+
+__all__ = [
+    "ExtractMode",
+    "ExtractTaskSpec",
+    "execute_extract_task",
+    "format_embedded_track_label",
+]

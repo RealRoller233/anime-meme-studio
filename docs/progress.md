@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 4C-2（CCIP 跨镜头角色聚类 + 参考图认人 + 按人物名称筛选）已完成**（分支 `ai/phase4c-character-clustering`）→ **Phase 4 全部收官**，待审查合并后正式启动 **Phase 5（PySide6 跨平台桌面图形界面 GUI）**
+- **当前阶段**：**Phase 5A（PySide6 跨平台桌面 GUI 骨架 + 视频提取工作台 + 环境与模型管理）已完成**（分支 `ai/phase5a-gui-workbench`），待审查合并与桌面真机体验后推进 **Phase 5B（可视化素材库瀑布流浏览器 + 角色改名工作台）**
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #14 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #15 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -22,7 +22,8 @@
 - [x] Phase 4A 表情夸张程度偏好与精排打分（PR #12 已合并，核心产品约束 1）：新增 `src/anime_meme/core/scoring/`（`EmotionCategory` 9 类情绪枚举、`ExpressionScore`、透明可解释 `EXPRESSION_TAG_LEXICON` 词典、钟形匹配函数 `exp(-(I-P)^2/(2σ^2))` 与 GIF 多帧反差聚合 `aggregate_clip_expression`）；`FrameSubjectAnalysis` 保留全量 `tag_scores` 防前 12 位截断丢失表情标签；接入静图 `run_mvp_pipeline`、动图 `run_gif_pipeline`（含轻量元数据流式精排、PNG/manifest 元数据写入）与 CLI `--expression-preset` / `--expression-preference` / `--emotions`；同步修正静态图 `extract` 默认主体不被误改为 `human,animal`，全量 112 项测试 0 警告通过
 - [x] Phase 4B 字幕双维度筛选（PR #13 已合并，核心产品约束 2）：新增核心依赖 `pysubs2>=1.7`（MIT）与可选 `ocr` 组（`rapidocr-onnxruntime>=1.4`，Apache-2.0）；新增 `src/anime_meme/core/subtitle/`，支持「显式外挂 > 显式内嵌轨 `--subtitle-track` > 同目录自动发现（优先 `.ass` 与中文轨）> MKV/MP4 多轨内嵌文本软字幕智能优选（避让 Signs/注释轨、中文标题识别简中>繁中>日文，优雅跳过 PGS 位图）> 零模型传统 CV 底部硬字幕带估算 / 可选 RapidOCR 适配器」；新增 `anime-meme subtitles <video>` 像播放器一样列出全部内嵌轨，以及可选跨平台软字幕烧录 `renderer.py`（`--burn-subtitle` / `--subtitle-font`，先裁剪后渲染白字黑边、GIF 逐帧时间轴同步切台词，默认关闭不改原图）；严格拆分维度 A 与维度 B 并接入静图/动图流水线与三模式软排序；`.gitignore` 新增 `test_*/` 忽略规则，全量 122 项测试 0 警告通过（含 macOS FFmpeg 缺少 `libwebp` 时自动回退 Pillow 原生 Animated WebP 编码保障）
 - [x] Phase 4C-1 本地 SQLite 素材库与秒级重裁/重编码（PR #14 已合并）：零新增依赖（使用 Python 标准库 `sqlite3` WAL 模式）；新增 `src/anime_meme/storage/`（`videos` / `characters` / `assets` 三表与索引、`LibraryStore` 幂等入库、番剧/类型/主体/情绪/表情区间/字幕台词/角色名多维组合检索、角色命名合并、软删除恢复与批量导出）与 `src/anime_meme/services/reprocess.py`（不重跑视频扫描与 ONNX 模型，按库内原视频路径+时间戳+检测框秒级重裁静图、重编 GIF/WebP 并支持补烧字幕）；CLI `extract` / `extract-gif` 新增 `--db` 自动入库并新增 `anime-meme library` 全套子命令，全量 126 项测试 0 警告通过
-- [x] Phase 4C-2 跨镜头动漫角色聚类（CCIP ONNX）与按人物名称筛选：零新增 Python 依赖；在 `registry.py` 注册开源模型 `ccip`（`deepghs/ccip_onnx` 的 `ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；新增 `src/anime_meme/core/anime_ai/ccip.py`（384×384 ImageNet 预处理、`CcipOnnxExtractor` 特征提取与 `model_metrics.onnx`/余弦距离矩阵、纯 NumPy 平均连接凝聚层次聚类 UPGMA）与 `src/anime_meme/services/character_clustering.py`（严格跳过纯动物与风景，支持全自动无监督聚类 `cluster_library_characters` 与单张参考图定向认人 `match_library_character_by_reference`，并写入 SQLite `characters` 表）；CLI 新增 `library cluster-characters` 与 `library match-character`，打通按人物名称筛选全集静图与动图，全量 132 项测试 0 警告通过
+- [x] Phase 4C-2 跨镜头动漫角色聚类（CCIP ONNX）与按人物名称筛选（PR #15 已合并）：零新增 Python 依赖；在 `registry.py` 注册开源模型 `ccip`（`deepghs/ccip_onnx` 的 `ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；新增 `src/anime_meme/core/anime_ai/ccip.py`（384×384 ImageNet 预处理、`CcipOnnxExtractor` 特征提取与 `model_metrics.onnx`/余弦距离矩阵、纯 NumPy 平均连接凝聚层次聚类 UPGMA）与 `src/anime_meme/services/character_clustering.py`（严格跳过纯动物与风景，支持全自动无监督聚类 `cluster_library_characters` 与单张参考图定向认人 `match_library_character_by_reference`，并写入 SQLite `characters` 表）；CLI 新增 `library cluster-characters` 与 `library match-character`，打通按人物名称筛选全集静图与动图，全量 132 项测试 0 警告通过
+- [x] Phase 5A PySide6 跨平台桌面 GUI 工作台：`pyproject.toml` 新增可选 `gui = ["PySide6>=6.7"]` 组与 `anime-meme-gui` 桌面入口（`core/` 始终保持纯 Python 严禁导入 `PySide6`）；新增 `src/anime_meme/ui/`（纯 Python 状态与配置映射 `state.py`、通用后台 `QThread` 与实时日志桥接 `workers.py`、支持拖放视频与自动扫描 MKV 多轨内嵌字幕及同目录外挂字幕的「视频提取工作台」`extract_tab.py`、展示环境与 4 个内置模型一键后台下载的「环境与模型管理」`models_tab.py` 及主窗口 `main_window.py` / `app.py`）；同步落定用户真机反馈 4 项交互优化（勾选「全部」自动联动人物/动物/风景三项、新增表情夸张度 `ExpressionPreset.UNLIMITED`「不区分」模式、未检测到字幕时字幕筛选栏自动置灰并默认按无字幕处理、以及「清空全部非必选项」一键按钮），全量 137 项测试 0 警告通过（含 PySide6 offscreen 冒烟测试）
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
@@ -36,12 +37,22 @@
 - **字幕双维度筛选方案（Phase 4B）**：引入纯 Python 轻量依赖 `pysubs2>=1.7`（MIT）解析外挂与内嵌 ASS/SRT 软字幕并自动剔除 OP/ED/Staff 行与矢量绘图指令；硬字幕默认提供零模型 OpenCV 底部笔画边缘密度检测兜底，可选组 `ocr` 预留 `rapidocr-onnxruntime`（Apache-2.0）适配器；维度 A（存在性/遮挡率/压脸判定）与维度 B（短句/标点/梗词/表情反差加分）严格解耦，默认软排序防 0 输出。
 - **本地 SQLite 素材库与秒级重处理方案（Phase 4C-1）**：零新增第三方依赖，基于标准库 `sqlite3`（开启 `foreign_keys` 与 `WAL` 模式）构建 `videos` / `characters` / `assets` 三表并在 `file_path` 上做幂等 UPSERT；通过保存源视频路径、精确时间戳、边界框与运动包络框 JSON，实现无需重跑全片扫描与 ONNX 模型的秒级重裁、改比例、补烧字幕与动图重编。
 - **跨镜头动漫角色聚类方案（Phase 4C-2）**：零新增 Python 依赖，注册 `deepghs/ccip_onnx`（`ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；纯 NumPy 实现 UPGMA 平均连接凝聚层次聚类，严格仅对人物素材提取单人裁剪特征（自动跳过动物与纯风景），同时提供「无监督自动聚类 + 改名/合并」与「单张参考图一键定向认人」双模式。
+- **跨平台桌面 GUI 架构方案（Phase 5A）**：`PySide6>=6.7`（LGPL-3.0）置于 `pyproject.toml` 的 `gui` 可选组，保持三端无头 CI 轻量且稳定；`ui/state.py` 维持纯 Python 便于跨平台全量单测；耗时视频提取、字幕轨探测与模型下载全部在 `QThread` 后台线程执行并通过 `QtLogHandler` 信号槽实时推送日志，确保主界面永不卡死。
 
 ## 开发环境与待确认项
 - [x] 主力操作系统与显卡型号：Arch Linux x86_64（KDE Plasma 6 Wayland，1.25x 缩放）、Intel Core i9-13900HX、NVIDIA GeForce RTX 4060 Laptop GPU（独显，驱动 620.85.02）+ Intel UHD（核显）、32 GB 内存（后续可按需在本机 `.venv` 选用 `onnxruntime-gpu` 开启 CUDA 加速，同时保持 CPU 保底）
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一阶段路线（Phase 5 — PySide6 跨平台桌面 GUI）
-1. **Phase 5A — PySide6 桌面端骨架与后台任务管理器**：在 `src/anime_meme/ui/` 搭建跨平台 Qt 桌面主窗口（严格与 `core/` 解耦，通过 `QThread`/工作线程调用 `core/` 与 `services/`），支持视频拖放导入、进度条、日志面板与一键提取静态图/GIF。
-2. **Phase 5B — 可视化素材库浏览器与交互工作台**：缩略图瀑布流预览、表情夸张度滑杆、字幕模式切换、角色代表图预览与一键改名/合并、单图秒级重裁预览、批量删除与导出精选集。
+## 下一阶段路线（Phase 5B → Phase 6 → Phase 7，已纳入用户规划）
+1. **Phase 5B — 可视化素材库与角色交互工作台 + 自定义 FFmpeg 路径**：
+   - 在主窗口第二标签页落地缩略图瀑布流网格、静态图与动态 GIF 实时播放预览、多维筛选栏（主体/情绪/表情区间/字幕关键词/角色名）、CCIP 一键聚类与角色代表图改名/合并、单图秒级重裁预览、批量软删除恢复与一键导出精选集；
+   - 在设置/环境页新增 **自定义 FFmpeg 可执行文件路径选择与持久化**（面向 Windows / macOS 用户手动指定 `ffmpeg.exe` / 自定义路径，Linux 默认自动探测系统 `ffmpeg`）。
+2. **Phase 6 — 底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间**：
+   - 在核心抽取/选段/推理/编码流水线接入统一进度回调 `progress_callback(stage, current, total)` 与滑动平均 **ETA 剩余时间估算**，驱动界面真实百分比进度条；
+   - **ONNX 批量推理（Batch=8/16）** 与 GPU 加速（CUDA / DirectML / CoreML）吞吐优化；
+   - **GIF 有界多进程并发 FFmpeg 编码**与视频解码/Seek 减冗余（可选硬件解码 NVDEC / VAAPI / VideoToolbox / D3D11VA）；
+   - GUI 异步缩略图缓存池与端到端性能基准测试脚本（Benchmark）。
+3. **Phase 7 — Release 发布准备、帮助/关于/更新检查与多平台打包分发**：
+   - 新增「帮助文档」「关于」（版本、开源协议、仓库致谢）页面，以及基于 GitHub Releases API 的**手动检查更新 + 可选启动自动检查更新**；
+   - 跨平台二进制打包与发行版适配：Windows 安装包/便携 ZIP、macOS `.app`/`.dmg`、**Arch Linux 标准 `PKGBUILD`**、以及面向 Ubuntu / Fedora 等发行版的通用 **AppImage** 与 `.deb` / `.rpm` 构建脚本及 GitHub Actions Release 自动发布流水线。

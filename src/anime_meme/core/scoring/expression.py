@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 
-from anime_meme.core.config import SelectionProfile, SubjectCategory
+from anime_meme.core.config import ExpressionPreset, SelectionProfile, SubjectCategory
 from anime_meme.core.exceptions import ConfigError
 from anime_meme.core.scoring.models import EmotionCategory, ExpressionScore
 from anime_meme.core.subject.models import FrameSubjectAnalysis
@@ -240,11 +240,14 @@ def evaluate_expression_from_tags(
         ordered_emotions = tuple(cat for cat, _ in sorted_emotions)
         primary_emotion = ordered_emotions[0]
 
-    match_score = compute_expression_match_score(
-        intensity,
-        preference=pref,
-        sigma=sigma,
-    )
+    if effective_profile.expression_preset is ExpressionPreset.UNLIMITED:
+        match_score = 1.0
+    else:
+        match_score = compute_expression_match_score(
+            intensity,
+            preference=pref,
+            sigma=sigma,
+        )
     return ExpressionScore(
         intensity=intensity,
         match_score=match_score,
@@ -306,25 +309,29 @@ def aggregate_clip_expression(
     min_i = min(intensities)
     contrast = max(0.0, max_i - min_i)
 
-    # 按用户偏好选择片段代表表情强度：
-    # - 偏平静（<= 0.35）：需要整段较平静，避免夹带剧烈颜艺混入低夸张档；
-    # - 偏夸张（>= 0.65）：以动作高潮的峰值颜艺为主导，且显著反差给予正向表现力加权；
-    # - 均衡档（0.35 ~ 0.65）：综合最贴合偏好的代表帧与全段均值。
-    if pref <= 0.35:
-        rep_intensity = 0.5 * mean_i + 0.5 * max_i
-    elif pref >= 0.65:
-        contrast_bonus = min(0.08, contrast * 0.20) if contrast >= 0.25 else 0.0
-        rep_intensity = min(1.0, 0.70 * max_i + 0.30 * mean_i + contrast_bonus)
+    if effective_profile.expression_preset is ExpressionPreset.UNLIMITED:
+        rep_intensity = mean_i
+        match_score = 1.0
     else:
-        closest_i = min(intensities, key=lambda val: abs(val - pref))
-        rep_intensity = 0.60 * closest_i + 0.40 * mean_i
+        # 按用户偏好选择片段代表表情强度：
+        # - 偏平静（<= 0.35）：需要整段较平静，避免夹带剧烈颜艺混入低夸张档；
+        # - 偏夸张（>= 0.65）：以动作高潮的峰值颜艺为主导，且显著反差给予正向表现力加权；
+        # - 均衡档（0.35 ~ 0.65）：综合最贴合偏好的代表帧与全段均值。
+        if pref <= 0.35:
+            rep_intensity = 0.5 * mean_i + 0.5 * max_i
+        elif pref >= 0.65:
+            contrast_bonus = min(0.08, contrast * 0.20) if contrast >= 0.25 else 0.0
+            rep_intensity = min(1.0, 0.70 * max_i + 0.30 * mean_i + contrast_bonus)
+        else:
+            closest_i = min(intensities, key=lambda val: abs(val - pref))
+            rep_intensity = 0.60 * closest_i + 0.40 * mean_i
 
-    rep_intensity = max(0.0, min(1.0, float(rep_intensity)))
-    match_score = compute_expression_match_score(
-        rep_intensity,
-        preference=pref,
-        sigma=sigma,
-    )
+        rep_intensity = max(0.0, min(1.0, float(rep_intensity)))
+        match_score = compute_expression_match_score(
+            rep_intensity,
+            preference=pref,
+            sigma=sigma,
+        )
 
     # 聚合情绪分布与最高置信度标签
     emotion_scores: dict[EmotionCategory, float] = {}
