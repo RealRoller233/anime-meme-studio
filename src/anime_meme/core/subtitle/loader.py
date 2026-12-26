@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,6 +20,7 @@ import av
 import pysubs2
 
 from anime_meme.core.exceptions import SubtitleError
+from anime_meme.core.ffmpeg_utils import resolve_ffmpeg_binary
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.subtitle.models import (
     EmbeddedSubtitleStreamInfo,
@@ -460,7 +460,7 @@ def extract_embedded_subtitle(
             return None
 
     rel_idx = chosen.stream_index
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = resolve_ffmpeg_binary()
     if ffmpeg_bin is None:
         logger.warning("未找到 ffmpeg，无法抽取容器内嵌字幕轨 0:s:%d", rel_idx)
         return None

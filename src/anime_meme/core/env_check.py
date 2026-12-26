@@ -10,8 +10,9 @@ from __future__ import annotations
 import importlib
 import logging
 import platform
-import shutil
 from typing import TypedDict
+
+from anime_meme.core.ffmpeg_utils import resolve_ffmpeg_binary
 
 logger = logging.getLogger(__name__)
 
@@ -59,11 +60,11 @@ def check_environment() -> EnvironmentInfo:
     """
     python_version = platform.python_version()
     platform_system = platform.system()
-    ffmpeg_available = shutil.which("ffmpeg") is not None
+    ffmpeg_available = resolve_ffmpeg_binary() is not None
     onnxruntime_providers = _get_onnxruntime_providers()
 
     if not ffmpeg_available:
-        logger.warning("未在系统 PATH 中找到 ffmpeg 可执行文件。")
+        logger.warning("未在系统 PATH 或自定义配置中找到 ffmpeg 可执行文件。")
 
     info: EnvironmentInfo = {
         "python_version": python_version,

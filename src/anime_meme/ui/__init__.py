@@ -5,6 +5,16 @@
 - 界面逻辑通过后台 ``QThread`` 调用核心引擎与服务，绝不阻塞主事件循环。
 """
 
+from anime_meme.ui.library_state import (
+    LibraryFilterState,
+    LibrarySnapshot,
+    ReprocessAssetSpec,
+    ReprocessResult,
+    execute_reprocess_asset,
+    format_asset_card_caption,
+    format_asset_detail_text,
+    load_library_snapshot,
+)
 from anime_meme.ui.state import (
     ExtractMode,
     ExtractTaskSpec,
@@ -15,6 +25,14 @@ from anime_meme.ui.state import (
 __all__ = [
     "ExtractMode",
     "ExtractTaskSpec",
+    "LibraryFilterState",
+    "LibrarySnapshot",
+    "ReprocessAssetSpec",
+    "ReprocessResult",
     "execute_extract_task",
+    "execute_reprocess_asset",
+    "format_asset_card_caption",
+    "format_asset_detail_text",
     "format_embedded_track_label",
+    "load_library_snapshot",
 ]

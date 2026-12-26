@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -66,6 +66,8 @@ from anime_meme.ui.workers import FunctionWorker
 
 class ExtractWorkbenchTab(QWidget):
     """视频表情包提取主工作台（支持拖放本地视频文件）。"""
+
+    library_updated = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -812,6 +814,7 @@ class ExtractWorkbenchTab(QWidget):
             extra_lines.append(
                 f"已自动入库 SQLite：{summary.imported_db_count} 条 -> {summary.db_path}"
             )
+            self.library_updated.emit(str(summary.db_path))
         extra_lines.append(f"输出目录：{summary.output_dir}")
         self._set_running(False, summary.detail_text)
         QMessageBox.information(self, "提取完成", "\n".join(extra_lines))

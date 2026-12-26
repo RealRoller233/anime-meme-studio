@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ from PIL import Image
 
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
 from anime_meme.core.exceptions import ConfigError, DependencyError, ExportError
+from anime_meme.core.ffmpeg_utils import resolve_ffmpeg_binary
 from anime_meme.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -40,11 +40,12 @@ class ExportedAnimation:
 
 
 def _ensure_ffmpeg() -> str:
-    """确认系统 PATH 中存在 ffmpeg，缺失时抛出清晰的 DependencyError。"""
-    ffmpeg_bin = shutil.which("ffmpeg")
+    """确认系统 PATH 或自定义配置中存在 ffmpeg，缺失时抛出清晰的 DependencyError。"""
+    ffmpeg_bin = resolve_ffmpeg_binary()
     if ffmpeg_bin is None:
         raise DependencyError(
-            "未在系统 PATH 中找到 ffmpeg 可执行文件，无法编码动图（GIF / WebP / APNG）。"
+            "未找到 ffmpeg 可执行文件，无法编码动图（GIF / WebP / APNG）。"
+            "请在系统安装 ffmpeg，或在桌面端「环境与模型管理」中手动指定 FFmpeg 路径。"
         )
     return ffmpeg_bin
 
