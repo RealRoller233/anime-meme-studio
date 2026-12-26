@@ -222,11 +222,21 @@ def test_library_store_character_rename_merge_and_search(tmp_path: Path) -> None
 
         store.upsert_character("char_010", "角色 X")
         store.upsert_character("char_011", "角色 Y")
+        store.upsert_character("char_012", "角色 Z")
         store.assign_asset_character(all_assets[0].asset_id, "char_010")
         store.assign_asset_character(all_assets[1].asset_id, "char_011")
+        store.assign_asset_character(all_assets[2].asset_id, "char_012")
+        merged_chars, migrated = store.merge_characters_batch(
+            ["char_011", "char_012"], "char_010"
+        )
+        assert merged_chars == 2
+        assert migrated == 2
+        assert len(store.list_characters()) == 1
+        assert store.list_characters()[0].asset_count == 3
+
         deleted_chars, cleared_assets = store.clear_characters()
-        assert deleted_chars == 2
-        assert cleared_assets == 2
+        assert deleted_chars == 1
+        assert cleared_assets == 3
         assert store.list_characters() == []
         assert len(store.query_assets()) == 3
 

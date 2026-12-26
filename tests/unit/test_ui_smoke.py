@@ -249,6 +249,39 @@ def test_library_tab_and_custom_ffmpeg_ui_offscreen(
         assert lib._grid.count() == 2
         assert img_path.exists()
 
+        # 验证「合并聚类」选择模式：单击勾选第 1 位 + Shift 连选第 3 位自动全勾 3 位并一次确认合并
+        with LibraryStore(db_path) as store:
+            store.upsert_character("char_a", "聚类A")
+            store.upsert_character("char_b", "聚类B")
+            store.upsert_character("char_c", "聚类C")
+            rows = store.query_assets()
+            store.assign_asset_character(rows[0].asset_id, "char_a")
+            store.assign_asset_character(rows[1].asset_id, "char_c")
+        lib.refresh_library()
+        assert lib._char_list.count() == 3
+
+        assert lib.enter_merge_mode() is True
+        assert lib._merge_bar.isHidden() is False
+        assert lib._confirm_merge_btn.isEnabled() is False
+
+        # 单击第 0 行自动勾选；Shift+单击第 2 行自动把 0..2 三位全部勾选
+        lib.handle_merge_row_click(0, shift_held=False)
+        assert len(lib._merge_checked_ids) == 1
+        assert lib._confirm_merge_btn.isEnabled() is False
+
+        lib.handle_merge_row_click(2, shift_held=True)
+        assert len(lib._merge_checked_ids) == 3
+        assert lib._confirm_merge_btn.isEnabled() is True
+
+        # 确认合并后：仅剩 1 位目标角色、2 条素材均归于该角色、且自动退出选择模式
+        merged_cnt, migrated_cnt = lib.confirm_merge_checked_characters("char_a")
+        assert merged_cnt == 2
+        assert migrated_cnt == 1
+        assert lib._merge_mode is False
+        assert lib._merge_bar.isHidden() is True
+        assert lib._char_list.count() == 1
+        assert lib._selected_character_id() == "char_a"
+
         # 重置筛选保持 2 条
         lib.reset_filters()
         assert lib._grid.count() == 2

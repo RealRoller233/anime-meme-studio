@@ -11,6 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QMovie, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -84,6 +85,9 @@ class LibraryWorkbenchTab(QWidget):
         self._assets_by_id: dict[int, AssetRecord] = {}
         self._characters: list[CharacterRecord] = []
         self._selected_char_id: str | None = None
+        self._merge_mode: bool = False
+        self._merge_checked_ids: set[str] = set()
+        self._merge_anchor_row: int | None = None
         self._syncing_filters = False
 
         self._build_ui(default_db_path)
@@ -392,6 +396,24 @@ class LibraryWorkbenchTab(QWidget):
         self._char_list.itemClicked.connect(self._on_character_item_clicked)
         layout.addWidget(self._char_list, stretch=1)
 
+        # 合并聚类多选模式专属确认条（平时隐藏，点击「合并聚类」后自动展开）
+        self._merge_bar = QWidget()
+        merge_bar_layout = QHBoxLayout(self._merge_bar)
+        merge_bar_layout.setContentsMargins(4, 2, 4, 2)
+        self._merge_hint_label = QLabel("合并选择模式：已勾选 0 位（单击勾选，Shift+单击连选）")
+        merge_bar_layout.addWidget(self._merge_hint_label, stretch=1)
+
+        self._confirm_merge_btn = QPushButton("确认合并")
+        self._confirm_merge_btn.setEnabled(False)
+        self._confirm_merge_btn.clicked.connect(self._on_confirm_merge_characters)
+        merge_bar_layout.addWidget(self._confirm_merge_btn)
+
+        self._cancel_merge_btn = QPushButton("取消合并")
+        self._cancel_merge_btn.clicked.connect(self.exit_merge_mode)
+        merge_bar_layout.addWidget(self._cancel_merge_btn)
+        self._merge_bar.setVisible(False)
+        layout.addWidget(self._merge_bar)
+
         btn_row1 = QHBoxLayout()
         self._cluster_btn = QPushButton("全库自动聚类 (CCIP)")
         self._cluster_btn.clicked.connect(self._on_cluster_characters)
@@ -407,8 +429,9 @@ class LibraryWorkbenchTab(QWidget):
         self._rename_char_btn.clicked.connect(self._on_rename_character)
         btn_row2.addWidget(self._rename_char_btn)
 
-        self._merge_char_btn = QPushButton("合并角色...")
-        self._merge_char_btn.clicked.connect(self._on_merge_character)
+        self._merge_char_btn = QPushButton("合并聚类")
+        self._merge_char_btn.setToolTip("进入多选合并模式：单击勾选人物，Shift+单击可连选两人之间的全部聚类")
+        self._merge_char_btn.clicked.connect(self._on_toggle_merge_mode)
         btn_row2.addWidget(self._merge_char_btn)
 
         self._show_all_chars_btn = QPushButton("查看全部")
@@ -443,6 +466,8 @@ class LibraryWorkbenchTab(QWidget):
         cleaned = db_path.strip()
         if not cleaned:
             return
+        if self._merge_mode:
+            self.exit_merge_mode()
         self._db_edit.setText(cleaned)
         if auto_refresh and Path(cleaned).exists():
             self.refresh_library()
@@ -576,6 +601,8 @@ class LibraryWorkbenchTab(QWidget):
         self._char_filter_combo.clear()
         self._char_filter_combo.addItem("全部角色", "")
         self._characters = list(snapshot.characters)
+        valid_cids = {ch.character_id for ch in self._characters}
+        self._merge_checked_ids.intersection_update(valid_cids)
         self._char_list.clear()
 
         restored_char_row = -1
@@ -585,6 +612,13 @@ class LibraryWorkbenchTab(QWidget):
 
             c_item = QListWidgetItem(label)
             c_item.setData(Qt.ItemDataRole.UserRole, ch.character_id)
+            if self._merge_mode:
+                state = (
+                    Qt.CheckState.Checked
+                    if ch.character_id in self._merge_checked_ids
+                    else Qt.CheckState.Unchecked
+                )
+                c_item.setData(Qt.ItemDataRole.CheckStateRole, state)
             sample = snapshot.character_sample_files.get(ch.character_id)
             if sample is not None:
                 c_item.setIcon(self._make_thumbnail_icon(sample, QSize(44, 44)))
@@ -601,6 +635,8 @@ class LibraryWorkbenchTab(QWidget):
             self._selected_char_id = None
         self._char_list.blockSignals(False)
         self._char_filter_combo.blockSignals(False)
+        if self._merge_mode:
+            self._update_merge_bar_state()
 
         # 填充左侧缩略图网格
         self._grid.clear()
@@ -884,6 +920,13 @@ class LibraryWorkbenchTab(QWidget):
         self._selected_char_id = str(val) if val else None
 
     def _on_character_item_clicked(self, item: QListWidgetItem) -> None:
+        if self._merge_mode:
+            row = self._char_list.row(item)
+            modifiers = QApplication.keyboardModifiers()
+            shift_held = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+            self.handle_merge_row_click(row, shift_held=shift_held)
+            return
+
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
         self._selected_char_id = cid or None
         self._char_list.setCurrentItem(item)
@@ -893,6 +936,8 @@ class LibraryWorkbenchTab(QWidget):
             self.refresh_library()
 
     def _clear_character_filter(self) -> None:
+        if self._merge_mode:
+            self.exit_merge_mode()
         self._selected_char_id = None
         self._char_list.clearSelection()
         self._char_list.setCurrentRow(-1)
@@ -1009,55 +1054,177 @@ class LibraryWorkbenchTab(QWidget):
         self._status_label.setText(f"已将角色 {cid} 重命名为「{new_name.strip()}」。")
         self.refresh_library()
 
-    def _on_merge_character(self) -> None:
-        if len(self._characters) < 2:
-            QMessageBox.information(self, "提示", "当前不足 2 位角色，无需合并。")
-            return
-        src_cid = self._selected_character_id()
-        if not src_cid:
-            # 未预先单击选中时，允许直接在弹窗里选择源角色，避免卡壳
-            src_labels = [f"{c.display_name} ({c.character_id}) [{c.asset_count}]" for c in self._characters]
-            chosen_src, ok_src = QInputDialog.getItem(
-                self,
-                "选择要被合并的源角色",
-                "请选择要被合并掉的源角色（其名下素材将迁移到目标角色）：",
-                src_labels,
-                0,
-                False,
-            )
-            if not ok_src or not chosen_src:
-                return
-            src_cid = self._characters[src_labels.index(chosen_src)].character_id
+    def _set_char_list_check_boxes(self, visible: bool) -> None:
+        """切换角色列表项的勾选框显示状态（不开启 ItemIsUserCheckable，防止与 itemClicked 双重翻转）。"""
+        for idx in range(self._char_list.count()):
+            item = self._char_list.item(idx)
+            if item is None:
+                continue
+            if visible:
+                cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+                state = (
+                    Qt.CheckState.Checked
+                    if cid in self._merge_checked_ids
+                    else Qt.CheckState.Unchecked
+                )
+                item.setData(Qt.ItemDataRole.CheckStateRole, state)
+            else:
+                item.setData(Qt.ItemDataRole.CheckStateRole, None)
 
-        src_obj = next((c for c in self._characters if c.character_id == src_cid), None)
-        src_desc = f"{src_obj.display_name} ({src_cid})" if src_obj is not None else src_cid
-        targets = [c for c in self._characters if c.character_id != src_cid]
-        labels = [f"{c.display_name} ({c.character_id}) [{c.asset_count}]" for c in targets]
+    def _update_merge_bar_state(self) -> None:
+        count = len(self._merge_checked_ids)
+        self._merge_hint_label.setText(
+            f"合并选择模式：已勾选 {count} 位（单击勾选/取消，Shift+单击连选区间）"
+        )
+        self._confirm_merge_btn.setEnabled(count >= 2)
+
+    def enter_merge_mode(self) -> bool:
+        """进入合并聚类多选模式（单击人物自动勾选，Shift+单击连选区间）。"""
+        if len(self._characters) < 2:
+            QMessageBox.information(self, "提示", "当前不足 2 位角色，无需合并聚类。")
+            return False
+        self._merge_mode = True
+        self._merge_checked_ids.clear()
+        self._merge_anchor_row = None
+        self._set_char_list_check_boxes(True)
+        self._merge_bar.setVisible(True)
+        self._merge_char_btn.setText("退出合并选择")
+        self._cluster_btn.setEnabled(False)
+        self._match_ref_btn.setEnabled(False)
+        self._rename_char_btn.setEnabled(False)
+        self._delete_char_btn.setEnabled(False)
+        self._clear_chars_btn.setEnabled(False)
+        self._update_merge_bar_state()
+        self._status_label.setText(
+            "已进入合并聚类选择模式：单击人物自动勾选，按住 Shift 单击另一位可共同勾选两者之间全部聚类，完成后点「确认合并」。"
+        )
+        return True
+
+    def exit_merge_mode(self) -> None:
+        """退出合并聚类选择模式并恢复正常角色浏览。"""
+        self._merge_mode = False
+        self._merge_checked_ids.clear()
+        self._merge_anchor_row = None
+        self._set_char_list_check_boxes(False)
+        self._merge_bar.setVisible(False)
+        self._merge_char_btn.setText("合并聚类")
+        busy = self._active_worker is not None and self._active_worker.isRunning()
+        self._cluster_btn.setEnabled(not busy)
+        self._match_ref_btn.setEnabled(not busy)
+        self._rename_char_btn.setEnabled(not busy)
+        self._delete_char_btn.setEnabled(not busy)
+        self._clear_chars_btn.setEnabled(not busy)
+
+    def _on_toggle_merge_mode(self) -> None:
+        if self._merge_mode:
+            self.exit_merge_mode()
+            self._status_label.setText("已退出合并聚类选择模式。")
+        else:
+            self.enter_merge_mode()
+
+    def handle_merge_row_click(self, row: int, *, shift_held: bool = False) -> None:
+        """在合并选择模式下处理单击勾选与 Shift 区间连选。"""
+        if not self._merge_mode or row < 0 or row >= self._char_list.count():
+            return
+
+        if (
+            shift_held
+            and self._merge_anchor_row is not None
+            and 0 <= self._merge_anchor_row < self._char_list.count()
+        ):
+            lo = min(self._merge_anchor_row, row)
+            hi = max(self._merge_anchor_row, row)
+            for idx in range(lo, hi + 1):
+                item = self._char_list.item(idx)
+                if item is None:
+                    continue
+                cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+                if cid:
+                    self._merge_checked_ids.add(cid)
+                    item.setData(Qt.ItemDataRole.CheckStateRole, Qt.CheckState.Checked)
+        else:
+            item = self._char_list.item(row)
+            if item is None:
+                return
+            cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            if not cid:
+                return
+            if cid in self._merge_checked_ids:
+                self._merge_checked_ids.remove(cid)
+                item.setData(Qt.ItemDataRole.CheckStateRole, Qt.CheckState.Unchecked)
+            else:
+                self._merge_checked_ids.add(cid)
+                item.setData(Qt.ItemDataRole.CheckStateRole, Qt.CheckState.Checked)
+            self._merge_anchor_row = row
+
+        self._update_merge_bar_state()
+
+    def confirm_merge_checked_characters(
+        self, target_character_id: str | None = None
+    ) -> tuple[int, int]:
+        """将当前已勾选的多个角色一次性原子合并到目标角色并退出选择模式。"""
+        selected_chars = [
+            c for c in self._characters if c.character_id in self._merge_checked_ids
+        ]
+        if len(selected_chars) < 2:
+            raise ValueError("请至少勾选 2 位角色再点击确认合并。")
+
+        if target_character_id is None:
+            # 默认保留素材数量最多的一位作为目标角色
+            target_obj = max(selected_chars, key=lambda c: (c.asset_count, c.character_id))
+            resolved_target = target_obj.character_id
+        else:
+            resolved_target = target_character_id
+
+        source_ids = [
+            c.character_id for c in selected_chars if c.character_id != resolved_target
+        ]
+        with LibraryStore(self._db_edit.text().strip()) as store:
+            merged_count, migrated_assets = store.merge_characters_batch(
+                source_ids, resolved_target
+            )
+
+        target_name = next(
+            (c.display_name for c in selected_chars if c.character_id == resolved_target),
+            resolved_target,
+        )
+        self.exit_merge_mode()
+        self._selected_char_id = resolved_target
+        if str(self._char_filter_combo.currentData() or "") in source_ids:
+            idx = self._char_filter_combo.findData(resolved_target)
+            self._char_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._status_label.setText(
+            f"合并聚类完成：已将 {merged_count} 个分组并入「{target_name} ({resolved_target})」（迁移 {migrated_assets} 条素材）。"
+        )
+        self.refresh_library()
+        return (merged_count, migrated_assets)
+
+    def _on_confirm_merge_characters(self) -> None:
+        selected_chars = [
+            c for c in self._characters if c.character_id in self._merge_checked_ids
+        ]
+        if len(selected_chars) < 2:
+            QMessageBox.information(self, "提示", "请至少勾选 2 位角色再点击确认合并。")
+            return
+
+        # 按素材数从多到少排序，默认选中素材最多的一位作为保留目标，按回车即可直接确认
+        ordered = sorted(selected_chars, key=lambda c: (-c.asset_count, c.character_id))
+        labels = [f"{c.display_name} ({c.character_id}) [{c.asset_count}]" for c in ordered]
         chosen, ok = QInputDialog.getItem(
             self,
-            "合并重复角色",
-            f"将「{src_desc}」下的全部素材合并入目标角色：",
+            "确认合并聚类",
+            f"即将合并已勾选的 {len(ordered)} 位角色，请选择合并后保留的目标角色名称：",
             labels,
             0,
             False,
         )
         if not ok or not chosen:
             return
-        target_cid = targets[labels.index(chosen)].character_id
+        target_cid = ordered[labels.index(chosen)].character_id
         try:
-            with LibraryStore(self._db_edit.text().strip()) as store:
-                migrated = store.merge_characters(src_cid, target_cid)
+            self.confirm_merge_checked_characters(target_cid)
         except Exception as exc:
-            QMessageBox.critical(self, "合并失败", str(exc))
-            return
-        self._selected_char_id = target_cid
-        if str(self._char_filter_combo.currentData() or "") == src_cid:
-            idx = self._char_filter_combo.findData(target_cid)
-            self._char_filter_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self._status_label.setText(
-            f"已将 {src_cid} 合并入 {target_cid}（迁移 {migrated} 条素材）。"
-        )
-        self.refresh_library()
+            QMessageBox.critical(self, "合并聚类失败", str(exc))
 
     def delete_character_by_id(self, character_id: str) -> int:
         """删除指定角色分组并刷新界面（供按钮与测试共用，绝不删除表情包文件）。"""
@@ -1157,13 +1324,14 @@ class LibraryWorkbenchTab(QWidget):
         self._status_label.setText(text)
         self._refresh_btn.setEnabled(not busy)
         self._reproc_run_btn.setEnabled((not busy) and (self._current_asset() is not None))
-        self._cluster_btn.setEnabled(not busy)
-        self._match_ref_btn.setEnabled(not busy)
-        self._rename_char_btn.setEnabled(not busy)
+        can_edit_chars = (not busy) and (not self._merge_mode)
+        self._cluster_btn.setEnabled(can_edit_chars)
+        self._match_ref_btn.setEnabled(can_edit_chars)
+        self._rename_char_btn.setEnabled(can_edit_chars)
         self._merge_char_btn.setEnabled(not busy)
-        self._delete_char_btn.setEnabled(not busy)
+        self._delete_char_btn.setEnabled(can_edit_chars)
         self._unassign_assets_btn.setEnabled(not busy)
-        self._clear_chars_btn.setEnabled(not busy)
+        self._clear_chars_btn.setEnabled(can_edit_chars)
 
     def _on_worker_failed(self, err_msg: str, _tb: str) -> None:
         self._set_busy(False, f"操作失败：{err_msg}")
