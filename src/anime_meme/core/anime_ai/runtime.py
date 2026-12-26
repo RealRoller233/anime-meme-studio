@@ -136,6 +136,9 @@ class OnnxSessionWrapper:
         providers = resolve_providers(device_preference)
 
         sess_options = ort.SessionOptions()
+        graph_opt = getattr(ort, "GraphOptimizationLevel", None)
+        if graph_opt is not None and hasattr(graph_opt, "ORT_ENABLE_ALL"):
+            sess_options.graph_optimization_level = graph_opt.ORT_ENABLE_ALL
         if intra_op_num_threads > 0:
             sess_options.intra_op_num_threads = intra_op_num_threads
 
@@ -192,6 +195,11 @@ class OnnxSessionWrapper:
         return [list(meta.shape) for meta in self._input_metas]
 
     @property
+    def supports_dynamic_batch(self) -> bool:
+        """判断模型第 0 维（Batch 维）是否支持动态批处理（如 ``None`` / ``'batch'`` / ``-1``）。"""
+        return session_supports_dynamic_batch(self)
+
+    @property
     def output_names(self) -> list[str]:
         """返回模型输出张量名称列表。"""
         return [meta.name for meta in self._output_metas]
@@ -210,3 +218,16 @@ class OnnxSessionWrapper:
                 f"ONNX 模型推理执行失败 ({self._model_path.name}): {exc}"
             ) from exc
         return [np.asarray(out) for out in outputs]
+
+
+def session_supports_dynamic_batch(session: Any) -> bool:
+    """检查任意 ONNX 推理会话输入第 0 维是否支持动态 Batch（Batch > 1）。"""
+    shapes = getattr(session, "input_shapes", None)
+    if not shapes or not shapes[0]:
+        return False
+    dim0 = shapes[0][0]
+    if dim0 is None or isinstance(dim0, str):
+        return True
+    if isinstance(dim0, int) and dim0 <= 0:
+        return True
+    return False

@@ -517,3 +517,170 @@ def _stream_frames_at_timestamps(
         raise
     except (_AV_BASE_ERROR, OSError, ValueError) as exc:
         raise VideoReadError(f"按时间戳回取原画质帧失败 ({path}): {exc}") from exc
+
+
+def iter_video_clip_segments(
+    video_path: str | Path,
+    windows: Sequence[tuple[float, float]],
+    *,
+    sample_fps: float | None = None,
+    max_width: int | None = None,
+    max_height: int | None = None,
+    seek_threshold_sec: float = 5.0,
+) -> Iterator[tuple[int, list[DecodedFrame]]]:
+    """单次打开视频容器并按升序时间窗流式抽取多个动作片段帧序列。
+
+    相比对每段动图反复 ``av.open()`` + ``seek()``，本函数：
+    1. 整个批次只打开一次视频容器并启用 FFmpeg 多线程解码（``thread_type="AUTO"``）；
+    2. 对重叠滑窗（如 35% 重叠的长镜头候选段）自动复用已解码的重叠帧，避免重复解码；
+    3. 每次产出后立即丢弃早于下一时间窗起点的帧，内存严格有界，绝不整片载入。
+
+    Yields:
+        tuple[int, list[DecodedFrame]]: ``(原始窗口索引, 该窗口采样帧列表)``。
+    """
+    path = _validate_video_path(video_path)
+    if not windows:
+        return
+    if sample_fps is not None:
+        sample_fps = _validate_finite_float(
+            sample_fps, "sample_fps", min_val=0.0, inclusive_min=False
+        )
+    if max_width is not None:
+        max_width = _validate_min_int(max_width, "max_width", 16)
+    if max_height is not None:
+        max_height = _validate_min_int(max_height, "max_height", 16)
+    seek_threshold_sec = _validate_finite_float(
+        seek_threshold_sec, "seek_threshold_sec", min_val=0.5, inclusive_min=True
+    )
+
+    ordered: list[tuple[int, float, float]] = []
+    for idx, (s, e) in enumerate(windows):
+        s_val = max(0.0, float(s))
+        e_val = max(s_val, float(e))
+        ordered.append((idx, s_val, e_val))
+    ordered.sort(key=lambda item: (item[1], item[2], item[0]))
+
+    min_interval = (1.0 / sample_fps) if sample_fps is not None else None
+
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                raise VideoReadError(f"文件不包含任何视频流: {path}")
+
+            stream = container.streams.video[0]
+            codec_ctx = getattr(stream, "cctx", stream.codec_context)
+            codec_ctx.thread_type = "AUTO"
+            fps = _extract_stream_fps(stream)
+
+            buffer: list[DecodedFrame] = []
+            frame_iter: Iterator[av.VideoFrame] = iter(container.decode(stream))
+            last_raw_ts: float | None = None
+            last_buffered_ts: float | None = None
+            sequential_idx = 0
+            eof = False
+
+            def _seek_to(target_sec: float) -> None:
+                nonlocal frame_iter, last_raw_ts, last_buffered_ts, eof
+                seek_pos = max(0.0, target_sec - 0.5)
+                try:
+                    container.seek(
+                        int(seek_pos * av.time_base),
+                        backward=True,
+                        any_frame=False,
+                    )
+                    buffer.clear()
+                    frame_iter = iter(container.decode(stream))
+                    last_raw_ts = None
+                    last_buffered_ts = None
+                    eof = False
+                except _AV_BASE_ERROR as exc:
+                    logger.warning(
+                        "批量片段解码跳转到 %.2fs 失败，继续顺序扫描: %s",
+                        seek_pos,
+                        exc,
+                    )
+
+            for pos, (orig_idx, w_start, w_end) in enumerate(ordered):
+                if w_end <= w_start + 1e-6:
+                    yield (orig_idx, [])
+                    continue
+
+                need_seek = False
+                if last_raw_ts is None:
+                    need_seek = w_start > seek_threshold_sec
+                elif w_start > last_raw_ts + seek_threshold_sec:
+                    need_seek = True
+                elif buffer and w_start < buffer[0].timestamp_sec - 0.25:
+                    need_seek = True
+                elif not buffer and w_start < last_raw_ts - 0.25:
+                    need_seek = True
+
+                if need_seek:
+                    _seek_to(w_start)
+
+                while not eof and (last_raw_ts is None or last_raw_ts < w_end - 1e-6):
+                    try:
+                        raw_frame = next(frame_iter)
+                    except StopIteration:
+                        eof = True
+                        break
+
+                    if raw_frame.time is not None:
+                        ts = float(raw_frame.time)
+                    elif fps > 0.0:
+                        ts = sequential_idx / fps
+                    else:
+                        ts = 0.0
+                    last_raw_ts = ts
+                    sequential_idx += 1
+
+                    # 跳过离当前窗口起点尚远的帧，省去昂贵的 RGB 像素格式转换
+                    if ts < w_start - 0.25:
+                        continue
+                    if (
+                        min_interval is not None
+                        and last_buffered_ts is not None
+                        and (ts - last_buffered_ts) < min_interval - 1e-6
+                    ):
+                        continue
+
+                    target_w, target_h = _compute_scaled_size(
+                        raw_frame.width, raw_frame.height, max_width, max_height
+                    )
+                    if target_w != raw_frame.width or target_h != raw_frame.height:
+                        rgb = raw_frame.reformat(
+                            width=target_w, height=target_h, format="rgb24"
+                        ).to_ndarray(format="rgb24")
+                    else:
+                        rgb = raw_frame.to_ndarray(format="rgb24")
+
+                    f_idx = int(round(ts * fps)) if fps > 0.0 else sequential_idx
+                    buffer.append(
+                        DecodedFrame(
+                            frame_index=f_idx,
+                            timestamp_sec=ts,
+                            width=int(rgb.shape[1]),
+                            height=int(rgb.shape[0]),
+                            rgb=rgb,
+                        )
+                    )
+                    last_buffered_ts = ts
+
+                seg_frames = [
+                    f
+                    for f in buffer
+                    if (w_start - 1e-6) <= f.timestamp_sec < (w_end - 1e-6)
+                ]
+                yield (orig_idx, seg_frames)
+
+                # 立即裁剪早于下一时间窗起点的帧，严格限制内存峰值
+                if pos + 1 < len(ordered):
+                    next_start = ordered[pos + 1][1]
+                    prune_before = next_start - 0.25
+                    buffer = [f for f in buffer if f.timestamp_sec >= prune_before]
+                else:
+                    buffer.clear()
+    except VideoReadError:
+        raise
+    except (_AV_BASE_ERROR, OSError, ValueError) as exc:
+        raise VideoReadError(f"批量流式抽取视频片段失败 ({path}): {exc}") from exc

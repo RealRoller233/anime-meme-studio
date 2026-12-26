@@ -18,6 +18,7 @@ from anime_meme.core.config import (
 )
 from anime_meme.core.cropping import CropTargetStrategy
 from anime_meme.core.exceptions import ConfigError
+from anime_meme.core.progress import ProgressCallback
 from anime_meme.services import (
     CharacterClusteringReport,
     ReferenceMatchReport,
@@ -366,6 +367,7 @@ def run_library_character_clustering(
     threshold: float | None = None,
     min_cluster_size: int = 2,
     only_unassigned: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> CharacterClusteringReport:
     """在后台线程加载本地 CCIP 模型并对全库人物素材执行自动聚类。"""
     manager = ModelManager(models_dir=models_dir)
@@ -380,6 +382,7 @@ def run_library_character_clustering(
             threshold=threshold,
             min_cluster_size=min_cluster_size,
             only_unassigned=only_unassigned,
+            progress_callback=progress_callback,
         )
 
 
@@ -392,6 +395,7 @@ def run_library_reference_match(
     device_preference: DevicePreference = DevicePreference.AUTO,
     threshold: float | None = None,
     replace_existing: bool = True,
+    progress_callback: ProgressCallback | None = None,
 ) -> ReferenceMatchReport:
     """在后台线程加载本地 CCIP 模型并按单张参考图一键定向认人。"""
     manager = ModelManager(models_dir=models_dir)
@@ -407,4 +411,5 @@ def run_library_reference_match(
             character_name,
             threshold=threshold,
             replace_existing=replace_existing,
+            progress_callback=progress_callback,
         )

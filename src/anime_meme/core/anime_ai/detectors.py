@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -20,8 +20,12 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from anime_meme.core.anime_ai.runtime import session_supports_dynamic_batch
 from anime_meme.core.exceptions import ConfigError, DependencyError
+from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.subject.models import BoundingBox, SubjectDetection
+
+logger = get_logger(__name__)
 
 
 class OnnxRunnerProtocol(Protocol):
@@ -258,13 +262,18 @@ class YoloOnnxDetector:
         self._input_size = input_size
         self._conf_threshold = conf_threshold
         self._iou_threshold = iou_threshold
+        self._dynamic_batch = session_supports_dynamic_batch(session)
+
+    def _preprocess_one(self, rgb: np.ndarray) -> tuple[LetterboxResult, np.ndarray]:
+        lb = letterbox_image(rgb, target_size=self._input_size)
+        blob = lb.image.astype(np.float32) / 255.0
+        chw = np.transpose(blob, (2, 0, 1))
+        return lb, chw
 
     def detect(self, rgb: np.ndarray) -> list[SubjectDetection]:
         """对输入原图 RGB 数组执行检测，返回原图坐标系下的目标列表。"""
-        lb = letterbox_image(rgb, target_size=self._input_size)
-        # YOLO ONNX 输入：RGB 归一化到 [0, 1]，形状 (1, 3, H, W)
-        blob = lb.image.astype(np.float32) / 255.0
-        blob = np.transpose(blob, (2, 0, 1))[None, ...]
+        lb, chw = self._preprocess_one(rgb)
+        blob = np.ascontiguousarray(chw[None, ...], dtype=np.float32)
         input_name = self._session.input_names[0]
         outputs = self._session.run({input_name: blob})
         return decode_yolo_output(
@@ -274,6 +283,63 @@ class YoloOnnxDetector:
             conf_threshold=self._conf_threshold,
             iou_threshold=self._iou_threshold,
         )
+
+    def detect_batch(
+        self,
+        rgbs: Sequence[np.ndarray],
+        *,
+        batch_size: int = 8,
+    ) -> list[list[SubjectDetection]]:
+        """对多帧 RGB 图像执行微批检测；若模型为固定 Batch=1 则自动平滑退回单帧推理。"""
+        n = len(rgbs)
+        if n == 0:
+            return []
+        if n == 1 or not self._dynamic_batch or batch_size <= 1:
+            return [self.detect(rgb) for rgb in rgbs]
+
+        results: list[list[SubjectDetection]] = []
+        input_name = self._session.input_names[0]
+        step = max(1, int(batch_size))
+
+        for start in range(0, n, step):
+            chunk = rgbs[start : start + step]
+            if len(chunk) == 1:
+                results.append(self.detect(chunk[0]))
+                continue
+            lbs: list[LetterboxResult] = []
+            chws: list[np.ndarray] = []
+            for rgb in chunk:
+                lb, chw = self._preprocess_one(rgb)
+                lbs.append(lb)
+                chws.append(chw)
+            batch_blob = np.ascontiguousarray(np.stack(chws, axis=0), dtype=np.float32)
+            try:
+                outputs = self._session.run({input_name: batch_blob})
+                batch_out = np.asarray(outputs[0], dtype=np.float32)
+                if batch_out.ndim != 3 or batch_out.shape[0] != len(chunk):
+                    raise ValueError(f"非预期的批输出形状: {batch_out.shape}")
+            except Exception as exc:
+                logger.info(
+                    "YOLO 模型 %s 不支持批输入 (%s)，自动降级为单帧推理。",
+                    self._label_kind,
+                    exc,
+                )
+                self._dynamic_batch = False
+                for rgb in chunk:
+                    results.append(self.detect(rgb))
+                continue
+
+            for idx, lb in enumerate(lbs):
+                results.append(
+                    decode_yolo_output(
+                        batch_out[idx],
+                        letterbox=lb,
+                        label_kind=self._label_kind,
+                        conf_threshold=self._conf_threshold,
+                        iou_threshold=self._iou_threshold,
+                    )
+                )
+        return results
 
 
 def load_wd_tag_names(csv_path: str | Path) -> list[tuple[str, int]]:
@@ -337,6 +403,28 @@ class WdTaggerOnnx:
         self._channels_first = bool(
             shapes and len(shapes[0]) == 4 and shapes[0][1] == 3
         )
+        self._dynamic_batch = session_supports_dynamic_batch(session)
+        # 预计算通用标签（category_id == 0）向量化掩码，避免每帧循环万次纯 Python 判断
+        self._general_mask = np.array(
+            [cat_id == 0 for _, cat_id in self._tags], dtype=bool
+        )
+
+    def _decode_probs_row(self, probs_row: np.ndarray, min_conf: float) -> dict[str, float]:
+        row = np.asarray(probs_row, dtype=np.float32).ravel()
+        limit = min(len(self._tags), row.size)
+        if limit == 0:
+            return {}
+        hit_indices = np.flatnonzero(
+            (row[:limit] >= min_conf) & self._general_mask[:limit]
+        )
+        if hit_indices.size == 0:
+            return {}
+        matched = [
+            (self._tags[int(i)][0], float(row[int(i)]))
+            for i in hit_indices
+        ]
+        matched.sort(key=lambda pair: pair[1], reverse=True)
+        return dict(matched)
 
     def predict_tags(
         self,
@@ -353,18 +441,53 @@ class WdTaggerOnnx:
         )
         input_name = self._session.input_names[0]
         outputs = self._session.run({input_name: tensor})
-        probs = np.asarray(outputs[0], dtype=np.float32).ravel()
+        return self._decode_probs_row(outputs[0], min_conf)
 
-        limit = min(len(self._tags), probs.size)
-        matched: list[tuple[str, float]] = []
-        for idx in range(limit):
-            tag_name, category_id = self._tags[idx]
-            # category_id == 0 为通用标签（人物/动物/风景/表情等）
-            if category_id != 0:
+    def predict_tags_batch(
+        self,
+        rgbs: Sequence[np.ndarray],
+        *,
+        threshold: float | None = None,
+        batch_size: int = 8,
+    ) -> list[dict[str, float]]:
+        """批量预测多帧图像的动漫通用标签；模型不支持动态 Batch 时自动退回逐帧推理。"""
+        n = len(rgbs)
+        if n == 0:
+            return []
+        min_conf = self._general_threshold if threshold is None else threshold
+        if n == 1 or not self._dynamic_batch or batch_size <= 1:
+            return [self.predict_tags(rgb, threshold=min_conf) for rgb in rgbs]
+
+        results: list[dict[str, float]] = []
+        input_name = self._session.input_names[0]
+        step = max(1, int(batch_size))
+
+        for start in range(0, n, step):
+            chunk = rgbs[start : start + step]
+            if len(chunk) == 1:
+                results.append(self.predict_tags(chunk[0], threshold=min_conf))
                 continue
-            score = float(probs[idx])
-            if score >= min_conf:
-                matched.append((tag_name, score))
+            tensors = [
+                preprocess_wd_tagger(
+                    rgb,
+                    target_size=self._input_size,
+                    channels_first=self._channels_first,
+                )[0]
+                for rgb in chunk
+            ]
+            batch_tensor = np.ascontiguousarray(np.stack(tensors, axis=0), dtype=np.float32)
+            try:
+                outputs = self._session.run({input_name: batch_tensor})
+                batch_probs = np.asarray(outputs[0], dtype=np.float32)
+                if batch_probs.ndim != 2 or batch_probs.shape[0] != len(chunk):
+                    raise ValueError(f"非预期的批标签输出形状: {batch_probs.shape}")
+            except Exception as exc:
+                logger.info("WD-Tagger 不支持批输入 (%s)，自动降级为单帧推理。", exc)
+                self._dynamic_batch = False
+                for rgb in chunk:
+                    results.append(self.predict_tags(rgb, threshold=min_conf))
+                continue
 
-        matched.sort(key=lambda pair: pair[1], reverse=True)
-        return dict(matched)
+            for idx in range(len(chunk)):
+                results.append(self._decode_probs_row(batch_probs[idx], min_conf))
+        return results

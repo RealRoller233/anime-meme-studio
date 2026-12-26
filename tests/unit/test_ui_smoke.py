@@ -22,6 +22,7 @@ from anime_meme.core.config import (  # noqa: E402
     SubtitleMode,
 )
 from anime_meme.core.ffmpeg_utils import set_configured_ffmpeg_path  # noqa: E402
+from anime_meme.core.progress import ProgressEvent, TaskControl  # noqa: E402
 from anime_meme.core.subtitle import EmbeddedSubtitleStreamInfo  # noqa: E402
 from anime_meme.core.user_settings import SETTINGS_PATH_ENV  # noqa: E402
 from anime_meme.storage import AssetKind, LibraryStore  # noqa: E402
@@ -58,12 +59,13 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         tab._apply_expr_preset(ExpressionPreset.HIGH)
         assert tab._expr_slider.value() == 85
 
-        # 3. 验证未检测到字幕时字幕筛选栏变灰不可点且默认按无字幕情形处理
+        # 3. 验证未检测到字幕时字幕筛选栏变灰不可点，且下拉框视觉上也默认显示「不限制字幕」
         assert tab._sub_mode_combo.isEnabled() is False
+        assert SubtitleMode(tab._sub_mode_combo.currentData()) is SubtitleMode.UNLIMITED
         assert tab._burn_sub_cb.isEnabled() is False
         assert tab.build_task_spec().subtitle_mode is SubtitleMode.UNLIMITED
 
-        # 探测到内嵌软字幕轨后字幕栏自动恢复可点
+        # 探测到内嵌软字幕轨后字幕栏自动恢复可点并切回默认「特殊吐槽字幕优先」
         tab._on_subtitles_probed(
             (
                 [
@@ -79,9 +81,10 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
             )
         )
         assert tab._sub_mode_combo.isEnabled() is True
+        assert SubtitleMode(tab._sub_mode_combo.currentData()) is SubtitleMode.SPECIAL_PRIORITY
         assert tab._burn_sub_cb.isEnabled() is True
 
-        # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物
+        # 4. 切换 GIF 模式：隐藏风景复选框，仅保留人物+动物，「全部」仅联动人物+动物，且支持设定动图高宽比与留白
         assert tab._cb_scenery.isHidden() is False
         tab._mode_gif_rb.setChecked(True)
         assert tab._cb_scenery.isHidden() is True
@@ -89,9 +92,13 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._cb_human.isChecked() is True
         assert tab._cb_animal.isChecked() is True
         assert tab._cb_all.isChecked() is True
+        tab._gif_ratio_combo.setCurrentText("1:1")
+        tab._gif_padding_spin.setValue(0.25)
         spec = tab.build_task_spec()
         assert spec.mode is ExtractMode.ANIMATED_GIF
         assert spec.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        assert spec.aspect_ratio == "1:1"
+        assert spec.crop_padding == pytest.approx(0.25)
         assert spec.expression_preference == pytest.approx(0.85)
 
         # 动图模式下取消动物后「全部」同步取消，再点「全部」也不会勾上风景
@@ -116,6 +123,7 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert cleared_gif.start_sec is None
         assert cleared_gif.max_exports is None
         assert cleared_gif.subjects == (SubjectCategory.HUMAN, SubjectCategory.ANIMAL)
+        assert cleared_gif.aspect_ratio == ""
         assert cleared_gif.expression_preset is ExpressionPreset.UNLIMITED
         assert cleared_gif.subtitle_mode is SubtitleMode.UNLIMITED
         assert cleared_gif.crop_subject is False
@@ -128,9 +136,42 @@ def test_main_window_and_tabs_offscreen_smoke() -> None:
         assert tab._cb_scenery.isChecked() is True
         assert tab.build_task_spec().subjects == (SubjectCategory.ALL,)
 
-        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型，且包含自定义 FFmpeg 路径设置
+        # 6. 模型管理页表格应完整列出所有 4 个内置 ONNX 模型，且提取工作台支持真实百分比进度条与 ETA
         assert window.models_tab._table.rowCount() == len(BUILTIN_MODELS)
         assert window.library_tab is not None
+        tab._on_extract_progress(
+            ProgressEvent(
+                stage="ai_analyze",
+                stage_label="AI 主体与表情微批分析",
+                current=4,
+                total=10,
+                overall_percent=64.0,
+                elapsed_sec=3.2,
+                eta_sec=12.0,
+                message="微批分析 4/10",
+            )
+        )
+        assert tab._progress.value() == 64
+        assert "约 12 秒" in tab._status_label.text()
+
+        # 7. 验证提取工作台「暂停 / 继续」与「停止」按钮联动
+        assert tab._pause_btn.isEnabled() is False
+        assert tab._stop_btn.isEnabled() is False
+        ctrl = TaskControl()
+        tab._extract_control = ctrl
+        tab._set_running(True, "运行中...")
+        assert tab._pause_btn.isEnabled() is True
+        assert tab._stop_btn.isEnabled() is True
+        assert tab.toggle_pause_extract() is True
+        assert tab._pause_btn.text() == "继续"
+        assert ctrl.is_paused is True
+        assert tab.toggle_pause_extract() is False
+        assert tab._pause_btn.text() == "暂停"
+        assert ctrl.is_paused is False
+        assert tab.stop_extract() is True
+        assert ctrl.is_cancelled is True
+        assert tab._stop_btn.isEnabled() is False
+        tab._set_running(False, "就绪")
     finally:
         window.close()
         app.processEvents()

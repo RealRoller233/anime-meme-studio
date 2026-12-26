@@ -154,3 +154,38 @@ def test_motion_envelope_auto_merges_human_and_animal_interaction() -> None:
     assert envelope.subject_box.x2 >= 525.0
     assert envelope.bbox.x1 <= 95.0
     assert envelope.bbox.x2 >= 525.0
+
+
+def test_flexible_gif_mode_respects_explicit_aspect_ratio_without_clipping_motion() -> None:
+    """运动完整优先模式下若显式设定高宽比，应优先扩展真实原图凑近目标比例且不裁肢体、不补假边。"""
+    base = np.full((360, 640, 3), (220, 230, 240), dtype=np.uint8)
+    frames = [base.copy(), base.copy()]
+    detections = [
+        [
+            SubjectDetection(
+                kind="head",
+                confidence=0.95,
+                bbox=BoundingBox(250.0, 120.0, 390.0, 220.0),
+            )
+        ]
+        for _ in frames
+    ]
+    envelope = compute_motion_envelope(frames, frame_detections=detections)
+    plan = plan_dynamic_gif_crop(
+        envelope,
+        640,
+        360,
+        export_profile=MediaExportProfile(
+            gif_crop_mode=GifCropMode.MOTION_PRIORITY_FLEXIBLE_RATIO,
+            crop_padding_ratio=0.15,
+            gif_max_width=400,
+            gif_max_height=400,
+        ),
+        aspect_ratio="1:1",
+    )
+    assert plan.crop_region.used_overflow_padding is False
+    assert 0 <= plan.crop_region.x1 < plan.crop_region.x2 <= 640
+    assert 0 <= plan.crop_region.y1 < plan.crop_region.y2 <= 360
+    assert abs(plan.output_canvas.width - plan.output_canvas.height) <= 2
+    assert plan.crop_region.x1 <= envelope.bbox.x1 and plan.crop_region.x2 >= envelope.bbox.x2
+    assert plan.crop_region.y1 <= envelope.bbox.y1 and plan.crop_region.y2 >= envelope.bbox.y2

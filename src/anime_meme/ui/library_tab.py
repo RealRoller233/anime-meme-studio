@@ -6,10 +6,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QMovie, QPixmap
+from PySide6.QtGui import QDesktopServices, QIcon, QImage, QMovie, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -43,6 +44,7 @@ from anime_meme.core.config import (
     ImageFormat,
 )
 from anime_meme.core.cropping import CropTargetStrategy
+from anime_meme.core.progress import ProgressEvent
 from anime_meme.core.scoring import EmotionCategory
 from anime_meme.services import CharacterClusteringReport, ReferenceMatchReport
 from anime_meme.storage import AssetKind, AssetRecord, CharacterRecord, LibraryStore
@@ -58,12 +60,13 @@ from anime_meme.ui.library_state import (
     run_library_character_clustering,
     run_library_reference_match,
 )
-from anime_meme.ui.workers import FunctionWorker
+from anime_meme.ui.workers import FunctionWorker, ThumbnailLoaderWorker
 
 _THUMB_W = 136
 _THUMB_H = 102
 _PREVIEW_W = 360
 _PREVIEW_H = 240
+_THUMB_CACHE_MAX = 800
 
 
 class LibraryWorkbenchTab(QWidget):
@@ -79,9 +82,12 @@ class LibraryWorkbenchTab(QWidget):
         super().__init__(parent)
         self._models_dir = models_dir
         self._active_worker: FunctionWorker | None = None
+        self._thumb_worker: ThumbnailLoaderWorker | None = None
+        self._thumb_generation: int = 0
         self._preview_movie: QMovie | None = None
         self._preview_source_path: Path | None = None
-        self._thumb_cache: dict[tuple[str, int], QIcon] = {}
+        self._thumb_cache: OrderedDict[tuple[str, int], QIcon] = OrderedDict()
+        self._grid_items_by_id: dict[int, QListWidgetItem] = {}
         self._assets_by_id: dict[int, AssetRecord] = {}
         self._characters: list[CharacterRecord] = []
         self._character_preview_assets: dict[str, AssetRecord] = {}
@@ -288,9 +294,12 @@ class LibraryWorkbenchTab(QWidget):
         # 底部任务状态栏
         status_row = QHBoxLayout()
         self._progress = QProgressBar()
-        self._progress.setRange(0, 0)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setFormat("%p%")
+        self._progress.setTextVisible(True)
         self._progress.setVisible(False)
-        self._progress.setMaximumWidth(180)
+        self._progress.setMaximumWidth(200)
         status_row.addWidget(self._progress)
 
         self._status_label = QLabel("就绪。")
@@ -474,8 +483,15 @@ class LibraryWorkbenchTab(QWidget):
             self.refresh_library()
 
     def cleanup(self) -> None:
-        """关闭前停止并释放 QMovie 句柄，避免 Windows 文件锁。"""
+        """关闭前停止异步缩略图线程并释放 QMovie 句柄，避免 Windows 文件锁。"""
+        self._cancel_thumb_worker()
         self._stop_preview_movie()
+
+    def _cancel_thumb_worker(self) -> None:
+        if self._thumb_worker is not None and self._thumb_worker.isRunning():
+            self._thumb_worker.requestInterruption()
+            self._thumb_worker.wait(500)
+        self._thumb_worker = None
 
     def _stop_preview_movie(self) -> None:
         if self._preview_movie is not None:
@@ -538,17 +554,35 @@ class LibraryWorkbenchTab(QWidget):
             self._syncing_filters = False
         self.refresh_library()
 
+    def _put_thumb_cache(self, key: tuple[str, int], icon: QIcon) -> None:
+        self._thumb_cache[key] = icon
+        self._thumb_cache.move_to_end(key)
+        while len(self._thumb_cache) > _THUMB_CACHE_MAX:
+            self._thumb_cache.popitem(last=False)
+
+    def _get_cached_thumbnail_icon(self, file_path: Path, size: QSize) -> QIcon | None:
+        if not file_path.exists():
+            return None
+        try:
+            mtime_ns = file_path.stat().st_mtime_ns
+        except OSError:
+            return None
+        cache_key = (f"{file_path}:{size.width()}x{size.height()}", mtime_ns)
+        cached = self._thumb_cache.get(cache_key)
+        if cached is not None:
+            self._thumb_cache.move_to_end(cache_key)
+        return cached
+
     def _make_thumbnail_icon(self, file_path: Path, size: QSize) -> QIcon:
+        cached = self._get_cached_thumbnail_icon(file_path, size)
+        if cached is not None:
+            return cached
         if not file_path.exists():
             return QIcon()
         try:
             mtime_ns = file_path.stat().st_mtime_ns
         except OSError:
             return QIcon()
-        cache_key = (f"{file_path}:{size.width()}x{size.height()}", mtime_ns)
-        cached = self._thumb_cache.get(cache_key)
-        if cached is not None:
-            return cached
         pixmap = QPixmap(str(file_path))
         if pixmap.isNull():
             return QIcon()
@@ -558,8 +592,26 @@ class LibraryWorkbenchTab(QWidget):
             Qt.TransformationMode.SmoothTransformation,
         )
         icon = QIcon(scaled)
-        self._thumb_cache[cache_key] = icon
+        self._put_thumb_cache((f"{file_path}:{size.width()}x{size.height()}", mtime_ns), icon)
         return icon
+
+    def _on_thumbnail_batch_ready(
+        self,
+        generation: int,
+        batch: list[tuple[int, str, int, QImage]],
+    ) -> None:
+        """在主线程接收后台线程缩放好的 QImage，转成 QIcon 回填网格并写入 LRU 缓存。"""
+        if generation != self._thumb_generation:
+            return
+        for asset_id, cache_key_str, mtime_ns, qimage in batch:
+            pixmap = QPixmap.fromImage(qimage)
+            if pixmap.isNull():
+                continue
+            icon = QIcon(pixmap)
+            self._put_thumb_cache((cache_key_str, mtime_ns), icon)
+            item = self._grid_items_by_id.get(asset_id)
+            if item is not None:
+                item.setIcon(icon)
 
     def refresh_library(self) -> None:
         """读取 SQLite 数据库并刷新缩略图网格、角色列表与统计信息。"""
@@ -640,19 +692,38 @@ class LibraryWorkbenchTab(QWidget):
         if self._merge_mode:
             self._update_merge_bar_state()
 
-        # 填充左侧缩略图网格
+        # 填充左侧缩略图网格：命中 LRU 缓存立即渲染，未命中交由后台异步缩略图池流式回填
+        self._cancel_thumb_worker()
+        self._thumb_generation += 1
+        current_gen = self._thumb_generation
         self._grid.clear()
         self._assets_by_id.clear()
+        self._grid_items_by_id.clear()
         thumb_size = QSize(_THUMB_W, _THUMB_H)
+        pending_thumb_reqs: list[tuple[int, Path, int, int]] = []
         for asset in snapshot.assets:
             self._assets_by_id[asset.asset_id] = asset
             item = QListWidgetItem(format_asset_card_caption(asset))
             item.setData(Qt.ItemDataRole.UserRole, asset.asset_id)
             item.setToolTip(str(asset.file_path))
-            icon = self._make_thumbnail_icon(asset.file_path, thumb_size)
-            if not icon.isNull():
-                item.setIcon(icon)
+            cached_icon = self._get_cached_thumbnail_icon(asset.file_path, thumb_size)
+            if cached_icon is not None:
+                item.setIcon(cached_icon)
+            elif asset.file_path.exists():
+                pending_thumb_reqs.append((asset.asset_id, asset.file_path, _THUMB_W, _THUMB_H))
             self._grid.addItem(item)
+            self._grid_items_by_id[asset.asset_id] = item
+
+        if pending_thumb_reqs:
+            loader = ThumbnailLoaderWorker(
+                current_gen,
+                pending_thumb_reqs,
+                batch_size=12,
+                parent=self,
+            )
+            loader.batch_ready.connect(self._on_thumbnail_batch_ready)
+            self._thumb_worker = loader
+            loader.start()
 
         self._status_label.setText(
             f"已加载 {len(snapshot.assets)} 条匹配素材（数据库：{snapshot.db_path.name}）。"
@@ -953,14 +1024,18 @@ class LibraryWorkbenchTab(QWidget):
         if not db_path or not Path(db_path).exists():
             QMessageBox.warning(self, "提示", "请先加载一个有效的 SQLite 素材库文件。")
             return
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
         self._set_busy(True, "正在后台运行 CCIP 全库人物聚类（自动跳过动物与风景）...")
         worker = FunctionWorker(
             run_library_character_clustering,
             db_path,
             models_dir=self._models_dir,
             device_preference=DevicePreference.AUTO,
+            inject_progress_callback=True,
             parent=self,
         )
+        worker.progress_updated.connect(self._on_worker_progress)
         worker.succeeded.connect(self._on_cluster_succeeded)
         worker.failed.connect(self._on_worker_failed)
         self._active_worker = worker
@@ -1003,6 +1078,8 @@ class LibraryWorkbenchTab(QWidget):
         if not ok or not char_name.strip():
             return
 
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
         self._set_busy(True, f"正在按参考图检索同角色素材：{char_name.strip()} ...")
         worker = FunctionWorker(
             run_library_reference_match,
@@ -1012,8 +1089,10 @@ class LibraryWorkbenchTab(QWidget):
             models_dir=self._models_dir,
             device_preference=DevicePreference.AUTO,
             replace_existing=True,
+            inject_progress_callback=True,
             parent=self,
         )
+        worker.progress_updated.connect(self._on_worker_progress)
         worker.succeeded.connect(self._on_match_ref_succeeded)
         worker.failed.connect(self._on_worker_failed)
         self._active_worker = worker
@@ -1358,6 +1437,12 @@ class LibraryWorkbenchTab(QWidget):
         self._delete_char_btn.setEnabled(can_edit_chars)
         self._unassign_assets_btn.setEnabled(not busy)
         self._clear_chars_btn.setEnabled(can_edit_chars)
+
+    def _on_worker_progress(self, event: object) -> None:
+        if isinstance(event, ProgressEvent):
+            self._progress.setRange(0, 100)
+            self._progress.setValue(max(0, min(100, int(round(event.overall_percent)))))
+            self._status_label.setText(event.format_status_text())
 
     def _on_worker_failed(self, err_msg: str, _tb: str) -> None:
         self._set_busy(False, f"操作失败：{err_msg}")

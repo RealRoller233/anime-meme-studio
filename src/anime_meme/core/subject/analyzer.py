@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 import numpy as np
@@ -367,3 +367,53 @@ class OnnxSubjectAnalyzer:
             tags = self._tagger.predict_tags(rgb)
 
         return classify_subject_from_signals(detections, tags)
+
+    def analyze_batch(
+        self,
+        rgbs: Sequence[np.ndarray],
+        *,
+        batch_size: int = 8,
+    ) -> list[FrameSubjectAnalysis]:
+        """批量分析多帧原图（自动利用 ONNX 微批推理，向下兼容仅实现单帧方法的自定义检测器）。"""
+        n = len(rgbs)
+        if n == 0:
+            return []
+        if n == 1:
+            return [self.analyze(rgbs[0])]
+
+        per_frame_dets: list[list[SubjectDetection]] = [[] for _ in range(n)]
+
+        if self._face_detector is not None:
+            detect_batch = getattr(self._face_detector, "detect_batch", None)
+            face_batches = (
+                detect_batch(rgbs, batch_size=batch_size)
+                if callable(detect_batch)
+                else [self._face_detector.detect(rgb) for rgb in rgbs]
+            )
+            for idx, dets in enumerate(face_batches):
+                per_frame_dets[idx].extend(dets)
+
+        if self._head_detector is not None:
+            detect_batch = getattr(self._head_detector, "detect_batch", None)
+            head_batches = (
+                detect_batch(rgbs, batch_size=batch_size)
+                if callable(detect_batch)
+                else [self._head_detector.detect(rgb) for rgb in rgbs]
+            )
+            for idx, dets in enumerate(head_batches):
+                per_frame_dets[idx].extend(dets)
+
+        if self._tagger is not None:
+            predict_batch = getattr(self._tagger, "predict_tags_batch", None)
+            tag_batches = (
+                predict_batch(rgbs, batch_size=batch_size)
+                if callable(predict_batch)
+                else [self._tagger.predict_tags(rgb) for rgb in rgbs]
+            )
+        else:
+            tag_batches = [{} for _ in range(n)]
+
+        return [
+            classify_subject_from_signals(per_frame_dets[idx], tag_batches[idx])
+            for idx in range(n)
+        ]

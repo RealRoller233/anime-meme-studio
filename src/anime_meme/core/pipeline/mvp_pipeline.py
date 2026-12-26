@@ -27,6 +27,7 @@ from anime_meme.core.encoding.image_encoder import save_static_image
 from anime_meme.core.exceptions import ConfigError, ExportError
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.pipeline.models import ExportedCandidate, MvpPipelineReport
+from anime_meme.core.progress import ProgressCallback, ProgressTracker, TaskControl
 from anime_meme.core.scoring import (
     EmotionCategory,
     ExpressionScore,
@@ -91,6 +92,21 @@ def _format_subtitle_summary(track: SubtitleTrack | None) -> str | None:
     return f"外挂软字幕 {name}（有效对白 {len(track.cues)} 条）"
 
 
+def _analyze_frames_batch(
+    analyzer: SubjectAnalyzerProtocol,
+    rgbs: Sequence[object],
+    *,
+    batch_size: int = 8,
+) -> list[FrameSubjectAnalysis]:
+    """优先调用分析器的微批推理接口，向下兼容仅实现单帧 ``analyze()`` 的自定义分析器。"""
+    if not rgbs:
+        return []
+    batch_fn = getattr(analyzer, "analyze_batch", None)
+    if callable(batch_fn):
+        return list(batch_fn(rgbs, batch_size=batch_size))
+    return [analyzer.analyze(rgb) for rgb in rgbs]  # type: ignore[arg-type]
+
+
 def run_mvp_pipeline(
     video_path: str | Path,
     *,
@@ -110,6 +126,9 @@ def run_mvp_pipeline(
     subtitle_font_path: str | Path | None = None,
     max_exports: int | None = None,
     write_manifest: bool = True,
+    progress_callback: ProgressCallback | None = None,
+    ai_batch_size: int = 8,
+    task_control: TaskControl | None = None,
 ) -> MvpPipelineReport:
     """执行端到端静态表情包提取流程（支持可选 ONNX 主体识别与智能居中留白裁剪）。
 
@@ -153,7 +172,23 @@ def run_mvp_pipeline(
 
     target_dir = Path(output_dir) if output_dir is not None else Path(effective_config.output_dir)
 
+    def _checkpoint() -> None:
+        if task_control is not None:
+            task_control.checkpoint()
+
     # 1. 探测原视频元信息
+    _checkpoint()
+    tracker = ProgressTracker(
+        progress_callback,
+        stage_weights=(
+            ("scene_detect", "镜头切分与字幕加载", 0.15),
+            ("sampling", "低清流式抽帧与去重", 0.35),
+            ("ai_analyze", "AI 主体与表情微批分析", 0.35),
+            ("export", "高清回取与编码导出", 0.15),
+        ),
+        task_control=task_control,
+    )
+    tracker.update("scene_detect", 0, 2, message="正在探测视频与切分镜头...", force=True)
     metadata = probe_video(video_path)
     logger.info(
         "开始零 AI MVP 流水线: %s (%dx%d, %.2f fps, %.2fs)",
@@ -170,6 +205,8 @@ def run_mvp_pipeline(
         start_sec=effective_config.selection.start_sec,
         end_sec=effective_config.selection.end_sec,
     )
+    tracker.update("scene_detect", 1, 2, message=f"已识别 {len(scenes)} 个镜头，正在检查字幕...", force=True)
+    _checkpoint()
     resolved_sub_track: SubtitleTrack | None = subtitle_track
     if resolved_sub_track is None and (
         auto_load_subtitle or subtitle_path is not None or subtitle_stream_index is not None
@@ -188,12 +225,20 @@ def run_mvp_pipeline(
     if burn_subtitle:
         font_path = resolve_subtitle_font_path(subtitle_font_path)
         resolved_render_cfg = SubtitleRenderConfig(font_path=font_path)
+    tracker.update("scene_detect", 2, 2, message="准备开始流式初筛", force=True)
 
     # 3 & 4. 第一阶段：低清流式抽帧 + 便宜质检 + 两级粗去重（不缓存原图）
     deduplicator = CoarseDeduplicator.from_selection_profile(effective_config.selection)
     pending_exports: list[_PendingExportMeta] = []
     sampled_count = 0
     dedup_dropped_count = 0
+    eff_start = effective_config.selection.start_sec or 0.0
+    eff_end = (
+        effective_config.selection.end_sec
+        if effective_config.selection.end_sec is not None
+        else metadata.duration_sec
+    )
+    eff_span = max(0.1, eff_end - eff_start)
 
     for sample in iter_adaptive_frames(
         metadata.path,
@@ -202,8 +247,16 @@ def run_mvp_pipeline(
         selection_profile=effective_config.selection,
         keep_rgb=True,
     ):
+        _checkpoint()
         assert sample.rgb is not None
         sampled_count += 1
+        rel_progress = int(max(0.0, min(1000.0, ((sample.timestamp_sec - eff_start) / eff_span) * 1000.0)))
+        tracker.update(
+            "sampling",
+            rel_progress,
+            1000,
+            message=f"已初筛 {sampled_count} 帧（保留 {len(pending_exports)} 帧）",
+        )
         candidate_id = f"s{sample.scene_index:03d}_f{sample.frame_index:06d}"
         dedup_res = deduplicator.check_and_add(candidate_id, sample.rgb)
         if dedup_res.is_duplicate:
@@ -411,50 +464,94 @@ def run_mvp_pipeline(
             ocr_detector=ocr_detector,
         )
 
+    tracker.update(
+        "sampling",
+        1000,
+        1000,
+        message=f"初筛完成，待分析候选 {len(pending_exports)} 帧",
+        force=True,
+    )
     if pending_exports:
         target_timestamps = [item.timestamp_sec for item in pending_exports]
         hq_frames = iter_frames_at_timestamps(metadata.path, target_timestamps)
+        batch_cap = max(1, int(ai_batch_size))
+        total_pending = len(pending_exports)
 
         if subject_analyzer is None and not subtitle_active:
-            for pending, hq_frame in zip(pending_exports, hq_frames):
+            tracker.update("ai_analyze", 1, 1, message="零 AI 模式，直接导出", force=True)
+            for idx_p, (pending, hq_frame) in enumerate(zip(pending_exports, hq_frames), start=1):
+                _checkpoint()
                 subject_filtered_count += _export_frame_with_crop(pending, hq_frame.rgb, None)
+                tracker.update(
+                    "export",
+                    idx_p,
+                    total_pending,
+                    message=f"已导出 {len(exported_items)} 张",
+                )
                 if max_exports is not None and len(exported_items) >= max_exports:
                     break
         elif max_exports is None:
-            # 无需按上限重排时：流式边做 AI/字幕过滤与裁剪边落盘，零图像数组累积
-            for pending, hq_frame in zip(pending_exports, hq_frames):
-                analysis: FrameSubjectAnalysis | None = None
-                expr_score: ExpressionScore | None = None
-                if subject_analyzer is not None:
-                    analysis = subject_analyzer.analyze(hq_frame.rgb)
-                    if not analysis.matches_profile(effective_config.selection):
-                        subject_filtered_count += 1
-                        continue
-                    expr_score = evaluate_expression_from_analysis(
-                        analysis, effective_config.selection
-                    )
-                    if not expr_score.matches_emotions(emotions):
-                        subject_filtered_count += 1
-                        continue
+            # 无需按上限重排时：按微批（默认 8 帧）滚动执行 AI 推理并边裁边落盘，严格控内存
+            processed_cnt = 0
+            pair_iter = zip(pending_exports, hq_frames)
+            while True:
+                _checkpoint()
+                chunk_pairs = []
+                for _ in range(batch_cap):
+                    nxt = next(pair_iter, None)
+                    if nxt is None:
+                        break
+                    chunk_pairs.append(nxt)
+                if not chunk_pairs:
+                    break
 
-                sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
-                if (
-                    sub_eval is not None
-                    and effective_config.selection.subtitle_strict_filter
-                    and not sub_eval.passed_strict_filter
-                ):
-                    subtitle_filtered_count += 1
-                    continue
-
-                subject_filtered_count += _export_frame_with_crop(
-                    pending,
-                    hq_frame.rgb,
-                    analysis,
-                    expression_score=expr_score,
-                    subtitle_eval=sub_eval,
+                chunk_rgbs = [hq.rgb for _, hq in chunk_pairs]
+                chunk_analyses: list[FrameSubjectAnalysis | None] = (
+                    _analyze_frames_batch(subject_analyzer, chunk_rgbs, batch_size=batch_cap)
+                    if subject_analyzer is not None
+                    else [None] * len(chunk_pairs)
                 )
+
+                for (pending, hq_frame), analysis in zip(chunk_pairs, chunk_analyses):
+                    _checkpoint()
+                    processed_cnt += 1
+                    expr_score: ExpressionScore | None = None
+                    if subject_analyzer is not None and analysis is not None:
+                        if not analysis.matches_profile(effective_config.selection):
+                            subject_filtered_count += 1
+                            continue
+                        expr_score = evaluate_expression_from_analysis(
+                            analysis, effective_config.selection
+                        )
+                        if not expr_score.matches_emotions(emotions):
+                            subject_filtered_count += 1
+                            continue
+
+                    sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
+                    if (
+                        sub_eval is not None
+                        and effective_config.selection.subtitle_strict_filter
+                        and not sub_eval.passed_strict_filter
+                    ):
+                        subtitle_filtered_count += 1
+                        continue
+
+                    subject_filtered_count += _export_frame_with_crop(
+                        pending,
+                        hq_frame.rgb,
+                        analysis,
+                        expression_score=expr_score,
+                        subtitle_eval=sub_eval,
+                    )
+                tracker.update(
+                    "ai_analyze",
+                    processed_cnt,
+                    total_pending,
+                    message=f"已分析 {processed_cnt}/{total_pending} 帧，已导出 {len(exported_items)} 张",
+                )
+            tracker.update("export", 1, 1, message=f"共导出 {len(exported_items)} 张", force=True)
         else:
-            # 启用 AI 或字幕评估且设有 max_exports 时：仅缓存轻量元数据，按表情 + 字幕 + 正脸综合精排
+            # 启用 AI 或字幕评估且设有 max_exports 时：微批推理仅缓存轻量元数据，再按综合分精排回取
             matched_records: list[
                 tuple[
                     _PendingExportMeta,
@@ -463,30 +560,56 @@ def run_mvp_pipeline(
                     SubtitleEvaluation | None,
                 ]
             ] = []
-            for pending, hq_frame in zip(pending_exports, hq_frames):
-                analysis = None
-                expr_score = None
-                if subject_analyzer is not None:
-                    analysis = subject_analyzer.analyze(hq_frame.rgb)
-                    if not analysis.matches_profile(effective_config.selection):
-                        subject_filtered_count += 1
-                        continue
-                    expr_score = evaluate_expression_from_analysis(
-                        analysis, effective_config.selection
-                    )
-                    if not expr_score.matches_emotions(emotions):
-                        subject_filtered_count += 1
-                        continue
+            processed_cnt = 0
+            pair_iter = zip(pending_exports, hq_frames)
+            while True:
+                _checkpoint()
+                chunk_pairs = []
+                for _ in range(batch_cap):
+                    nxt = next(pair_iter, None)
+                    if nxt is None:
+                        break
+                    chunk_pairs.append(nxt)
+                if not chunk_pairs:
+                    break
 
-                sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
-                if (
-                    sub_eval is not None
-                    and effective_config.selection.subtitle_strict_filter
-                    and not sub_eval.passed_strict_filter
-                ):
-                    subtitle_filtered_count += 1
-                    continue
-                matched_records.append((pending, analysis, expr_score, sub_eval))
+                chunk_rgbs = [hq.rgb for _, hq in chunk_pairs]
+                chunk_analyses = (
+                    _analyze_frames_batch(subject_analyzer, chunk_rgbs, batch_size=batch_cap)
+                    if subject_analyzer is not None
+                    else [None] * len(chunk_pairs)
+                )
+
+                for (pending, hq_frame), analysis in zip(chunk_pairs, chunk_analyses):
+                    _checkpoint()
+                    processed_cnt += 1
+                    expr_score = None
+                    if subject_analyzer is not None and analysis is not None:
+                        if not analysis.matches_profile(effective_config.selection):
+                            subject_filtered_count += 1
+                            continue
+                        expr_score = evaluate_expression_from_analysis(
+                            analysis, effective_config.selection
+                        )
+                        if not expr_score.matches_emotions(emotions):
+                            subject_filtered_count += 1
+                            continue
+
+                    sub_eval = _eval_frame_subtitle(pending, hq_frame.rgb, analysis, expr_score)
+                    if (
+                        sub_eval is not None
+                        and effective_config.selection.subtitle_strict_filter
+                        and not sub_eval.passed_strict_filter
+                    ):
+                        subtitle_filtered_count += 1
+                        continue
+                    matched_records.append((pending, analysis, expr_score, sub_eval))
+                tracker.update(
+                    "ai_analyze",
+                    processed_cnt,
+                    total_pending,
+                    message=f"微批分析 {processed_cnt}/{total_pending} 帧（命中 {len(matched_records)} 帧）",
+                )
 
             def _rank_key(
                 rec: tuple[
@@ -524,15 +647,23 @@ def run_mvp_pipeline(
             if matched_records:
                 final_timestamps = [rec[0].timestamp_sec for rec in matched_records]
                 final_frames = iter_frames_at_timestamps(metadata.path, final_timestamps)
-                for (pending, analysis, expr_score, sub_eval), hq_frame in zip(
-                    matched_records, final_frames
+                total_final = len(matched_records)
+                for exp_idx, ((pending, analysis, expr_score, sub_eval), hq_frame) in enumerate(
+                    zip(matched_records, final_frames), start=1
                 ):
+                    _checkpoint()
                     subject_filtered_count += _export_frame_with_crop(
                         pending,
                         hq_frame.rgb,
                         analysis,
                         expression_score=expr_score,
                         subtitle_eval=sub_eval,
+                    )
+                    tracker.update(
+                        "export",
+                        exp_idx,
+                        total_final,
+                        message=f"正在导出精选静图 {exp_idx}/{total_final}",
                     )
                     if len(exported_items) >= max_exports:
                         break
@@ -571,4 +702,5 @@ def run_mvp_pipeline(
         report.exported_count,
         target_dir,
     )
+    tracker.finish(message=f"静态图提取完成，共导出 {report.exported_count} 张")
     return report

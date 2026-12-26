@@ -48,6 +48,7 @@ from anime_meme.core.config import (
     SubtitleMode,
 )
 from anime_meme.core.cropping import CropTargetStrategy
+from anime_meme.core.progress import ProgressEvent, TaskControl
 from anime_meme.core.subtitle import (
     EmbeddedSubtitleStreamInfo,
     discover_external_subtitle,
@@ -73,12 +74,15 @@ class ExtractWorkbenchTab(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._extract_worker: FunctionWorker | None = None
+        self._extract_control: TaskControl | None = None
         self._probe_worker: FunctionWorker | None = None
         self._last_output_dir: Path | None = None
         self._syncing_expr = False
         self._syncing_subjects = False
         self._expr_unlimited = False
         self._has_detected_soft_sub = False
+        self._sub_controls_were_enabled = False
+        self._saved_active_sub_mode: SubtitleMode = SubtitleMode.SPECIAL_PRIORITY
         self._build_ui()
         self._update_mode_visibility()
         self._update_subtitle_controls_enabled()
@@ -333,6 +337,23 @@ class ExtractWorkbenchTab(QWidget):
         )
         g_row1.addWidget(self._gif_mode_combo)
 
+        g_row1.addWidget(QLabel("高宽比:"))
+        self._gif_ratio_combo = QComboBox()
+        self._gif_ratio_combo.setEditable(True)
+        self._gif_ratio_combo.addItems(["", "1:1", "4:3", "3:4", "16:9"])
+        self._gif_ratio_combo.setPlaceholderText("留空=柔性自动")
+        self._gif_ratio_combo.setToolTip(
+            "运动完整优先模式下优先用真实原图凑近该比例且不裁肢体；严格高宽比+补边模式下精确输出该比例"
+        )
+        g_row1.addWidget(self._gif_ratio_combo)
+
+        g_row1.addWidget(QLabel("留白比例:"))
+        self._gif_padding_spin = QDoubleSpinBox()
+        self._gif_padding_spin.setRange(0.0, 2.0)
+        self._gif_padding_spin.setSingleStep(0.05)
+        self._gif_padding_spin.setValue(0.35)
+        g_row1.addWidget(self._gif_padding_spin)
+
         g_row1.addWidget(QLabel("动图格式:"))
         self._anim_fmt_combo = QComboBox()
         for afmt in AnimatedFormat:
@@ -393,6 +414,20 @@ class ExtractWorkbenchTab(QWidget):
         self._run_btn.clicked.connect(self._on_start_extract)
         action_row.addWidget(self._run_btn, stretch=2)
 
+        self._pause_btn = QPushButton("暂停")
+        self._pause_btn.setMinimumHeight(36)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setToolTip("在当前步骤安全点暂停后台提取（不计入 ETA 耗时），再次点击继续")
+        self._pause_btn.clicked.connect(self.toggle_pause_extract)
+        action_row.addWidget(self._pause_btn, stretch=1)
+
+        self._stop_btn = QPushButton("停止")
+        self._stop_btn.setMinimumHeight(36)
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setToolTip("安全停止当前提取任务，已导出的文件将保留在输出目录")
+        self._stop_btn.clicked.connect(self.stop_extract)
+        action_row.addWidget(self._stop_btn, stretch=1)
+
         self._clear_optional_btn = QPushButton("清空全部非必选项")
         self._clear_optional_btn.setToolTip(
             "一键将全部非必选项重置为不限制/不勾选，仅保留已填的输入视频与输出目录"
@@ -406,7 +441,10 @@ class ExtractWorkbenchTab(QWidget):
         action_row.addWidget(self._open_out_btn, stretch=1)
 
         self._progress = QProgressBar()
-        self._progress.setRange(0, 0)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setFormat("%p%")
+        self._progress.setTextVisible(True)
         self._progress.setVisible(False)
         action_row.addWidget(self._progress, stretch=2)
         outer.addLayout(action_row)
@@ -568,14 +606,28 @@ class ExtractWorkbenchTab(QWidget):
         )
 
     def _update_subtitle_controls_enabled(self) -> None:
-        """未检测到字幕时将字幕筛选栏置灰不可点，并默认按无字幕情形处理。"""
+        """未检测到字幕时将字幕筛选栏置灰并显示「不限制字幕」，检测到字幕后恢复可用模式。"""
         enabled = self._has_subtitle_source()
+        if not enabled:
+            if self._sub_controls_were_enabled:
+                cur_data = self._sub_mode_combo.currentData()
+                if cur_data is not None:
+                    self._saved_active_sub_mode = SubtitleMode(cur_data)
+            unlimited_idx = self._sub_mode_combo.findData(SubtitleMode.UNLIMITED)
+            if unlimited_idx >= 0:
+                self._sub_mode_combo.setCurrentIndex(unlimited_idx)
+        elif not self._sub_controls_were_enabled:
+            restore_idx = self._sub_mode_combo.findData(self._saved_active_sub_mode)
+            if restore_idx >= 0:
+                self._sub_mode_combo.setCurrentIndex(restore_idx)
+
+        self._sub_controls_were_enabled = enabled
         self._sub_mode_combo.setEnabled(enabled)
         self._sub_strict_cb.setEnabled(enabled)
         self._burn_sub_cb.setEnabled(enabled)
         if not enabled:
             self._sub_hint_label.setText(
-                "未检测到软字幕：字幕筛选已自动置灰，默认按无字幕情形处理（如需启用可手动选外挂字幕或勾选硬字幕估算）。"
+                "未检测到软字幕：字幕筛选已自动置灰并默认设为「不限制字幕」（如需启用可手动选外挂字幕或勾选硬字幕估算）。"
             )
         elif self._has_detected_soft_sub:
             self._sub_hint_label.setText("已检测到可用软字幕，可自由选择筛选模式与烧录选项。")
@@ -595,6 +647,7 @@ class ExtractWorkbenchTab(QWidget):
         self._sub_strict_cb.setChecked(False)
         self._hard_sub_cb.setChecked(False)
         self._burn_sub_cb.setChecked(False)
+        self._saved_active_sub_mode = SubtitleMode.UNLIMITED
         unlimited_sub_idx = self._sub_mode_combo.findData(SubtitleMode.UNLIMITED)
         if unlimited_sub_idx >= 0:
             self._sub_mode_combo.setCurrentIndex(unlimited_sub_idx)
@@ -612,6 +665,7 @@ class ExtractWorkbenchTab(QWidget):
 
         self._crop_subject_cb.setChecked(False)
         self._static_ratio_combo.setCurrentText("")
+        self._gif_ratio_combo.setCurrentText("")
         self._gif_mb_spin.setValue(0.0)
         self._single_clip_cb.setChecked(False)
         self._auto_db_cb.setChecked(False)
@@ -763,8 +817,16 @@ class ExtractWorkbenchTab(QWidget):
             max_exports=max_exp if max_exp > 0 else None,
             image_format=ImageFormat(self._img_fmt_combo.currentData()),
             crop_subject=self._crop_subject_cb.isChecked(),
-            aspect_ratio=self._static_ratio_combo.currentText().strip(),
-            crop_padding=float(self._padding_spin.value()),
+            aspect_ratio=(
+                self._gif_ratio_combo.currentText().strip()
+                if is_gif
+                else self._static_ratio_combo.currentText().strip()
+            ),
+            crop_padding=(
+                float(self._gif_padding_spin.value())
+                if is_gif
+                else float(self._padding_spin.value())
+            ),
             crop_strategy=CropTargetStrategy(self._crop_strategy_combo.currentData()),
             crop_target_index=int(self._target_index_spin.value()),
             animated_format=AnimatedFormat(self._anim_fmt_combo.currentData()),
@@ -792,17 +854,96 @@ class ExtractWorkbenchTab(QWidget):
             return
 
         self._log_box.clear()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._last_output_dir = Path(spec.output_dir)
+        control = TaskControl()
+        self._extract_control = control
         self._set_running(True, f"正在后台提取：{Path(spec.video_path).name} ...")
-        worker = FunctionWorker(execute_extract_task, spec, parent=self)
+        worker = FunctionWorker(
+            execute_extract_task,
+            spec,
+            inject_progress_callback=True,
+            task_control=control,
+            parent=self,
+        )
+        worker.progress_updated.connect(self._on_extract_progress)
         worker.succeeded.connect(self._on_extract_succeeded)
+        worker.cancelled.connect(self._on_extract_cancelled)
         worker.failed.connect(self._on_extract_failed)
         self._extract_worker = worker
         worker.start()
 
+    def toggle_pause_extract(self) -> bool:
+        """在提取运行中切换暂停与继续，返回切换后的暂停状态。"""
+        control = self._extract_control
+        if control is None or control.is_cancelled:
+            return False
+        if control.is_paused:
+            control.resume()
+            self._pause_btn.setText("暂停")
+            self._status_label.setText(
+                f"已恢复提取（当前进度 {self._progress.value()}%）..."
+            )
+            return False
+        control.pause()
+        self._pause_btn.setText("继续")
+        self._status_label.setText(
+            f"已暂停（当前进度 {self._progress.value()}%），点击「继续」恢复提取或点「停止」结束任务。"
+        )
+        return True
+
+    def stop_extract(self) -> bool:
+        """向正在运行或暂停中的提取任务发送安全停止指令。"""
+        control = self._extract_control
+        if control is None:
+            return False
+        control.cancel()
+        self._pause_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
+        self._status_label.setText("正在安全停止当前提取任务，请稍候...")
+        return True
+
+    def cleanup(self) -> None:
+        """窗口关闭时安全停止后台提取任务，避免残留子进程。"""
+        if self._extract_control is not None:
+            self._extract_control.cancel()
+        if self._extract_worker is not None and self._extract_worker.isRunning():
+            self._extract_worker.wait(1500)
+
+    def _on_extract_progress(self, event: object) -> None:
+        if isinstance(event, ProgressEvent):
+            self._progress.setValue(max(0, min(100, int(round(event.overall_percent)))))
+            if self._extract_control is not None and self._extract_control.is_paused:
+                self._status_label.setText(
+                    f"已暂停（当前进度 {self._progress.value()}%），点击「继续」恢复提取。"
+                )
+            elif self._extract_control is not None and self._extract_control.is_cancelled:
+                self._status_label.setText("正在安全停止当前提取任务，请稍候...")
+            else:
+                self._status_label.setText(event.format_status_text())
+
     def _set_running(self, running: bool, status_text: str) -> None:
         self._run_btn.setEnabled(not running)
+        self._clear_optional_btn.setEnabled(not running)
+        self._pause_btn.setEnabled(running)
+        self._stop_btn.setEnabled(running)
+        if not running:
+            self._pause_btn.setText("暂停")
+            self._extract_control = None
         self._progress.setVisible(running)
         self._status_label.setText(status_text)
+
+    def _on_extract_cancelled(self, reason: str) -> None:
+        if self._last_output_dir is not None and self._last_output_dir.exists():
+            self._open_out_btn.setEnabled(True)
+        self._set_running(False, f"提取已停止：{reason}（已导出的文件保留在输出目录）")
+        self.append_log(f"[已停止] {reason}")
+        QMessageBox.information(
+            self,
+            "任务已停止",
+            f"{reason}\n\n在停止前已导出的图片/动图文件均已完好保留在输出目录中。",
+        )
 
     def _on_extract_succeeded(self, summary: ExtractTaskSummary) -> None:
         self._last_output_dir = summary.output_dir

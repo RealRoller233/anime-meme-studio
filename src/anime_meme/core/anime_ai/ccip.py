@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Protocol
 
 import cv2
@@ -20,7 +21,10 @@ import numpy as np
 
 from anime_meme.core.anime_ai.detectors import OnnxRunnerProtocol
 from anime_meme.core.anime_ai.registry import ModelManager
-from anime_meme.core.anime_ai.runtime import OnnxSessionWrapper
+from anime_meme.core.anime_ai.runtime import (
+    OnnxSessionWrapper,
+    session_supports_dynamic_batch,
+)
 from anime_meme.core.config import DevicePreference
 from anime_meme.core.exceptions import ConfigError
 from anime_meme.core.logging_setup import get_logger
@@ -102,6 +106,7 @@ class CcipOnnxExtractor:
         self._feat_session = feat_session
         self._metrics_session = metrics_session
         self._input_size = input_size
+        self._dynamic_batch = session_supports_dynamic_batch(feat_session)
 
     @property
     def default_threshold(self) -> float:
@@ -141,6 +146,50 @@ class CcipOnnxExtractor:
         outputs = self._feat_session.run({input_name: blob})
         feat = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
         return np.ascontiguousarray(feat, dtype=np.float32)
+
+    def extract_embeddings_batch(
+        self,
+        rgbs: Sequence[np.ndarray],
+        *,
+        batch_size: int = 8,
+    ) -> list[np.ndarray]:
+        """微批提取多张角色裁剪图特征向量；不支持动态 Batch 时自动退回逐张提取。"""
+        n = len(rgbs)
+        if n == 0:
+            return []
+        if n == 1 or not self._dynamic_batch or batch_size <= 1:
+            return [self.extract_embedding(rgb) for rgb in rgbs]
+
+        results: list[np.ndarray] = []
+        input_name = self._feat_session.input_names[0]
+        step = max(1, int(batch_size))
+
+        for start in range(0, n, step):
+            chunk = rgbs[start : start + step]
+            if len(chunk) == 1:
+                results.append(self.extract_embedding(chunk[0]))
+                continue
+            blobs = [
+                preprocess_ccip_image(rgb, target_size=self._input_size)[0]
+                for rgb in chunk
+            ]
+            batch_blob = np.ascontiguousarray(np.stack(blobs, axis=0), dtype=np.float32)
+            try:
+                outputs = self._feat_session.run({input_name: batch_blob})
+                batch_feats = np.asarray(outputs[0], dtype=np.float32)
+                if batch_feats.ndim < 2 or batch_feats.shape[0] != len(chunk):
+                    raise ValueError(f"非预期的 CCIP 批输出形状: {batch_feats.shape}")
+            except Exception as exc:
+                logger.info("CCIP 特征模型不支持批输入 (%s)，自动降级为单图提取。", exc)
+                self._dynamic_batch = False
+                for rgb in chunk:
+                    results.append(self.extract_embedding(rgb))
+                continue
+
+            for idx in range(len(chunk)):
+                vec = batch_feats[idx].reshape(-1)
+                results.append(np.ascontiguousarray(vec, dtype=np.float32))
+        return results
 
     def compute_distance_matrix(self, embeddings: np.ndarray) -> np.ndarray:
         """计算 ``(N, D)`` 批量特征向量的 ``(N, N)`` 对称角色距离矩阵。"""
