@@ -99,6 +99,28 @@ def test_extract_task_spec_validation_and_app_config_mapping(tmp_path: Path) -> 
     assert cfg.export.gif_fps == 12
     assert cfg.export.gif_max_size_mb == pytest.approx(5.0)
 
+    # 动图模式禁止风景主体，传入 ALL 时自动收窄为人物+动物
+    gif_scenery = ExtractTaskSpec(
+        mode=ExtractMode.ANIMATED_GIF,
+        video_path=str(dummy_vid),
+        output_dir=str(tmp_path / "gif_scenery"),
+        subjects=(SubjectCategory.SCENERY,),
+    )
+    with pytest.raises(ConfigError, match="风景"):
+        gif_scenery.validate()
+
+    gif_all = ExtractTaskSpec(
+        mode=ExtractMode.ANIMATED_GIF,
+        video_path=str(dummy_vid),
+        output_dir=str(tmp_path / "gif_all"),
+        subjects=(SubjectCategory.ALL,),
+    )
+    gif_all.validate()
+    assert gif_all.build_app_config().selection.subject_categories == (
+        SubjectCategory.HUMAN,
+        SubjectCategory.ANIMAL,
+    )
+
 
 def test_format_embedded_track_label() -> None:
     """验证内嵌字幕轨下拉选项标签格式化（文本轨 vs 蓝光位图轨）。"""

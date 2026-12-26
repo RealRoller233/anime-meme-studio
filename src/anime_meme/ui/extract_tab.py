@@ -475,12 +475,32 @@ class ExtractWorkbenchTab(QWidget):
         is_gif = self._mode_gif_rb.isChecked()
         self._static_group.setVisible(not is_gif)
         self._gif_group.setVisible(is_gif)
-        # 切换动图模式时自动勾上人物+动物统一主体（延续方案 A 体验）
-        if is_gif and self._cb_human.isChecked() and not self._cb_animal.isChecked():
-            self._cb_animal.setChecked(True)
+        # 动态表情包模式不提供风景选项，隐藏风景复选框并按人物+动物重新同步「全部」
+        self._cb_scenery.setVisible(not is_gif)
+        self._syncing_subjects = True
+        try:
+            if is_gif:
+                self._cb_scenery.setChecked(False)
+                if not self._cb_human.isChecked() and not self._cb_animal.isChecked():
+                    self._cb_human.setChecked(True)
+                    self._cb_animal.setChecked(True)
+                elif self._cb_human.isChecked() and not self._cb_animal.isChecked():
+                    # 切换动图模式时自动勾上人物+动物统一主体（延续方案 A 体验）
+                    self._cb_animal.setChecked(True)
+                self._cb_all.setChecked(
+                    self._cb_human.isChecked() and self._cb_animal.isChecked()
+                )
+            else:
+                self._cb_all.setChecked(
+                    self._cb_human.isChecked()
+                    and self._cb_animal.isChecked()
+                    and self._cb_scenery.isChecked()
+                )
+        finally:
+            self._syncing_subjects = False
 
     def _on_subject_all_toggled(self, checked: bool) -> None:
-        """勾选「全部」时自动联动全选人物、动物、风景；取消时保持手动微调自由。"""
+        """勾选「全部」时自动联动全选当前模式支持的全部主体（静图三项 / 动图人物+动物）。"""
         if self._syncing_subjects:
             return
         self._syncing_subjects = True
@@ -488,21 +508,27 @@ class ExtractWorkbenchTab(QWidget):
             if checked:
                 self._cb_human.setChecked(True)
                 self._cb_animal.setChecked(True)
-                self._cb_scenery.setChecked(True)
+                if not self._mode_gif_rb.isChecked():
+                    self._cb_scenery.setChecked(True)
+                else:
+                    self._cb_scenery.setChecked(False)
         finally:
             self._syncing_subjects = False
 
     def _on_concrete_subject_toggled(self, _checked: bool) -> None:
-        """人物/动物/风景三项全勾时自动勾上「全部」，取消任意一项时自动取消「全部」。"""
+        """当前模式可用主体全勾时自动勾上「全部」，取消任意一项时自动取消「全部」。"""
         if self._syncing_subjects:
             return
         self._syncing_subjects = True
         try:
-            all_selected = (
-                self._cb_human.isChecked()
-                and self._cb_animal.isChecked()
-                and self._cb_scenery.isChecked()
-            )
+            if self._mode_gif_rb.isChecked():
+                all_selected = self._cb_human.isChecked() and self._cb_animal.isChecked()
+            else:
+                all_selected = (
+                    self._cb_human.isChecked()
+                    and self._cb_animal.isChecked()
+                    and self._cb_scenery.isChecked()
+                )
             self._cb_all.setChecked(all_selected)
         finally:
             self._syncing_subjects = False
@@ -571,7 +597,15 @@ class ExtractWorkbenchTab(QWidget):
         if unlimited_sub_idx >= 0:
             self._sub_mode_combo.setCurrentIndex(unlimited_sub_idx)
 
-        self._cb_all.setChecked(True)
+        is_gif = self._mode_gif_rb.isChecked()
+        self._syncing_subjects = True
+        try:
+            self._cb_human.setChecked(True)
+            self._cb_animal.setChecked(True)
+            self._cb_scenery.setChecked(not is_gif)
+            self._cb_all.setChecked(True)
+        finally:
+            self._syncing_subjects = False
         self._apply_expr_preset(ExpressionPreset.UNLIMITED)
 
         self._crop_subject_cb.setChecked(False)
@@ -658,16 +692,26 @@ class ExtractWorkbenchTab(QWidget):
 
     def build_task_spec(self) -> ExtractTaskSpec:
         """收集当前界面所有控件状态构造 ``ExtractTaskSpec``。"""
+        is_gif = self._mode_gif_rb.isChecked()
         subjects: list[SubjectCategory] = []
-        if self._cb_all.isChecked():
-            subjects.append(SubjectCategory.ALL)
+        if is_gif:
+            if self._cb_all.isChecked():
+                subjects.extend([SubjectCategory.HUMAN, SubjectCategory.ANIMAL])
+            else:
+                if self._cb_human.isChecked():
+                    subjects.append(SubjectCategory.HUMAN)
+                if self._cb_animal.isChecked():
+                    subjects.append(SubjectCategory.ANIMAL)
         else:
-            if self._cb_human.isChecked():
-                subjects.append(SubjectCategory.HUMAN)
-            if self._cb_animal.isChecked():
-                subjects.append(SubjectCategory.ANIMAL)
-            if self._cb_scenery.isChecked():
-                subjects.append(SubjectCategory.SCENERY)
+            if self._cb_all.isChecked():
+                subjects.append(SubjectCategory.ALL)
+            else:
+                if self._cb_human.isChecked():
+                    subjects.append(SubjectCategory.HUMAN)
+                if self._cb_animal.isChecked():
+                    subjects.append(SubjectCategory.ANIMAL)
+                if self._cb_scenery.isChecked():
+                    subjects.append(SubjectCategory.SCENERY)
 
         pref = self._expr_slider.value() / 100.0
         if self._expr_unlimited:
