@@ -23,7 +23,7 @@
 - [x] Phase 4B 字幕双维度筛选（PR #13 已合并，核心产品约束 2）：新增核心依赖 `pysubs2>=1.7`（MIT）与可选 `ocr` 组（`rapidocr-onnxruntime>=1.4`，Apache-2.0）；新增 `src/anime_meme/core/subtitle/`，支持「显式外挂 > 显式内嵌轨 `--subtitle-track` > 同目录自动发现（优先 `.ass` 与中文轨）> MKV/MP4 多轨内嵌文本软字幕智能优选（避让 Signs/注释轨、中文标题识别简中>繁中>日文，优雅跳过 PGS 位图）> 零模型传统 CV 底部硬字幕带估算 / 可选 RapidOCR 适配器」；新增 `anime-meme subtitles <video>` 像播放器一样列出全部内嵌轨，以及可选跨平台软字幕烧录 `renderer.py`（`--burn-subtitle` / `--subtitle-font`，先裁剪后渲染白字黑边、GIF 逐帧时间轴同步切台词，默认关闭不改原图）；严格拆分维度 A 与维度 B 并接入静图/动图流水线与三模式软排序；`.gitignore` 新增 `test_*/` 忽略规则，全量 122 项测试 0 警告通过（含 macOS FFmpeg 缺少 `libwebp` 时自动回退 Pillow 原生 Animated WebP 编码保障）
 - [x] Phase 4C-1 本地 SQLite 素材库与秒级重裁/重编码（PR #14 已合并）：零新增依赖（使用 Python 标准库 `sqlite3` WAL 模式）；新增 `src/anime_meme/storage/`（`videos` / `characters` / `assets` 三表与索引、`LibraryStore` 幂等入库、番剧/类型/主体/情绪/表情区间/字幕台词/角色名多维组合检索、角色命名合并、软删除恢复与批量导出）与 `src/anime_meme/services/reprocess.py`（不重跑视频扫描与 ONNX 模型，按库内原视频路径+时间戳+检测框秒级重裁静图、重编 GIF/WebP 并支持补烧字幕）；CLI `extract` / `extract-gif` 新增 `--db` 自动入库并新增 `anime-meme library` 全套子命令，全量 126 项测试 0 警告通过
 - [x] Phase 4C-2 跨镜头动漫角色聚类（CCIP ONNX）与按人物名称筛选（PR #15 已合并）：零新增 Python 依赖；在 `registry.py` 注册开源模型 `ccip`（`deepghs/ccip_onnx` 的 `ccip-caformer-24-randaug-pruned`，OpenRAIL，按需下载）；新增 `src/anime_meme/core/anime_ai/ccip.py`（384×384 ImageNet 预处理、`CcipOnnxExtractor` 特征提取与 `model_metrics.onnx`/余弦距离矩阵、纯 NumPy 平均连接凝聚层次聚类 UPGMA）与 `src/anime_meme/services/character_clustering.py`（严格跳过纯动物与风景，支持全自动无监督聚类 `cluster_library_characters` 与单张参考图定向认人 `match_library_character_by_reference`，并写入 SQLite `characters` 表）；CLI 新增 `library cluster-characters` 与 `library match-character`，打通按人物名称筛选全集静图与动图，全量 132 项测试 0 警告通过
-- [x] Phase 5A PySide6 跨平台桌面 GUI 工作台：`pyproject.toml` 新增可选 `gui = ["PySide6>=6.7"]` 组与 `anime-meme-gui` 桌面入口（`core/` 始终保持纯 Python 严禁导入 `PySide6`）；新增 `src/anime_meme/ui/`（纯 Python 状态与配置映射 `state.py`、通用后台 `QThread` 与实时日志桥接 `workers.py`、支持拖放视频与自动扫描 MKV 多轨内嵌字幕的「视频提取工作台」`extract_tab.py`、展示环境与 4 个内置模型一键后台下载的「环境与模型管理」`models_tab.py` 及主窗口 `main_window.py` / `app.py`），完整可视化呈现四项核心产品约束，全量 136 项测试 0 警告通过（含 PySide6 offscreen 无头冒烟测试）
+- [x] Phase 5A PySide6 跨平台桌面 GUI 工作台：`pyproject.toml` 新增可选 `gui = ["PySide6>=6.7"]` 组与 `anime-meme-gui` 桌面入口（`core/` 始终保持纯 Python 严禁导入 `PySide6`）；新增 `src/anime_meme/ui/`（纯 Python 状态与配置映射 `state.py`、通用后台 `QThread` 与实时日志桥接 `workers.py`、支持拖放视频与自动扫描 MKV 多轨内嵌字幕及同目录外挂字幕的「视频提取工作台」`extract_tab.py`、展示环境与 4 个内置模型一键后台下载的「环境与模型管理」`models_tab.py` 及主窗口 `main_window.py` / `app.py`）；同步落定用户真机反馈 4 项交互优化（勾选「全部」自动联动人物/动物/风景三项、新增表情夸张度 `ExpressionPreset.UNLIMITED`「不区分」模式、未检测到字幕时字幕筛选栏自动置灰并默认按无字幕处理、以及「清空全部非必选项」一键按钮），全量 137 项测试 0 警告通过（含 PySide6 offscreen 冒烟测试）
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。
@@ -44,5 +44,15 @@
 - [ ] 未来分发方向（个人自用 / 开源 / 闭源）
 - [x] Python 3.10+ 与 FFmpeg 环境验证（Arch Linux，`.venv` 为 Python 3.12.16，系统 FFmpeg n9.1）
 
-## 下一阶段路线（Phase 5B — 可视化素材库与角色交互工作台）
-1. **Phase 5B — 可视化素材库浏览器与交互工作台**：在主窗口第二标签页落地缩略图瀑布流网格、静态图与动态 GIF 实时播放预览、多维筛选栏（主体/情绪/表情区间/字幕关键词/角色名）、CCIP 一键聚类与角色代表图改名/合并、单图秒级重裁预览、批量软删除恢复与一键导出精选集。
+## 下一阶段路线（Phase 5B → Phase 6 → Phase 7，已纳入用户规划）
+1. **Phase 5B — 可视化素材库与角色交互工作台 + 自定义 FFmpeg 路径**：
+   - 在主窗口第二标签页落地缩略图瀑布流网格、静态图与动态 GIF 实时播放预览、多维筛选栏（主体/情绪/表情区间/字幕关键词/角色名）、CCIP 一键聚类与角色代表图改名/合并、单图秒级重裁预览、批量软删除恢复与一键导出精选集；
+   - 在设置/环境页新增 **自定义 FFmpeg 可执行文件路径选择与持久化**（面向 Windows / macOS 用户手动指定 `ffmpeg.exe` / 自定义路径，Linux 默认自动探测系统 `ffmpeg`）。
+2. **Phase 6 — 底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间**：
+   - 在核心抽取/选段/推理/编码流水线接入统一进度回调 `progress_callback(stage, current, total)` 与滑动平均 **ETA 剩余时间估算**，驱动界面真实百分比进度条；
+   - **ONNX 批量推理（Batch=8/16）** 与 GPU 加速（CUDA / DirectML / CoreML）吞吐优化；
+   - **GIF 有界多进程并发 FFmpeg 编码**与视频解码/Seek 减冗余（可选硬件解码 NVDEC / VAAPI / VideoToolbox / D3D11VA）；
+   - GUI 异步缩略图缓存池与端到端性能基准测试脚本（Benchmark）。
+3. **Phase 7 — Release 发布准备、帮助/关于/更新检查与多平台打包分发**：
+   - 新增「帮助文档」「关于」（版本、开源协议、仓库致谢）页面，以及基于 GitHub Releases API 的**手动检查更新 + 可选启动自动检查更新**；
+   - 跨平台二进制打包与发行版适配：Windows 安装包/便携 ZIP、macOS `.app`/`.dmg`、**Arch Linux 标准 `PKGBUILD`**、以及面向 Ubuntu / Fedora 等发行版的通用 **AppImage** 与 `.deb` / `.rpm` 构建脚本及 GitHub Actions Release 自动发布流水线。

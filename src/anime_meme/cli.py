@@ -230,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--expression-preset",
         choices=[item.value for item in ExpressionPreset],
         default=None,
-        help="表情夸张度偏好三档快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺），绝不修改原图",
+        help="表情夸张度偏好快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺）| unlimited（不区分），绝不修改原图",
     )
     extract_parser.add_argument(
         "--expression-preference",
@@ -484,7 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--expression-preset",
         choices=[item.value for item in ExpressionPreset],
         default=None,
-        help="表情夸张度偏好三档快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺），绝不修改原图",
+        help="表情夸张度偏好快捷选择：low（平静/三无）| medium（均衡）| high（夸张颜艺）| unlimited（不区分），绝不修改原图",
     )
     gif_parser.add_argument(
         "--expression-preference",

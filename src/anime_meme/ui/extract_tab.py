@@ -50,6 +50,7 @@ from anime_meme.core.config import (
 from anime_meme.core.cropping import CropTargetStrategy
 from anime_meme.core.subtitle import (
     EmbeddedSubtitleStreamInfo,
+    discover_external_subtitle,
     list_embedded_subtitles,
     select_best_embedded_subtitle,
 )
@@ -73,8 +74,12 @@ class ExtractWorkbenchTab(QWidget):
         self._probe_worker: FunctionWorker | None = None
         self._last_output_dir: Path | None = None
         self._syncing_expr = False
+        self._syncing_subjects = False
+        self._expr_unlimited = False
+        self._has_detected_soft_sub = False
         self._build_ui()
         self._update_mode_visibility()
+        self._update_subtitle_controls_enabled()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -168,6 +173,10 @@ class ExtractWorkbenchTab(QWidget):
         self._cb_scenery = QCheckBox("风景 (scenery)")
         self._cb_all = QCheckBox("全部 (all)")
         self._cb_human.setChecked(True)
+        self._cb_all.toggled.connect(self._on_subject_all_toggled)
+        self._cb_human.toggled.connect(self._on_concrete_subject_toggled)
+        self._cb_animal.toggled.connect(self._on_concrete_subject_toggled)
+        self._cb_scenery.toggled.connect(self._on_concrete_subject_toggled)
         subj_row.addWidget(self._cb_human)
         subj_row.addWidget(self._cb_animal)
         subj_row.addWidget(self._cb_scenery)
@@ -177,12 +186,17 @@ class ExtractWorkbenchTab(QWidget):
 
         expr_row = QHBoxLayout()
         expr_row.addWidget(QLabel("表情夸张度:"))
+        self._btn_expr_unlimited = QPushButton("不区分")
         self._btn_expr_low = QPushButton("低 (平静/三无)")
         self._btn_expr_med = QPushButton("中 (均衡)")
         self._btn_expr_high = QPushButton("高 (夸张颜艺)")
+        self._btn_expr_unlimited.clicked.connect(
+            lambda: self._apply_expr_preset(ExpressionPreset.UNLIMITED)
+        )
         self._btn_expr_low.clicked.connect(lambda: self._apply_expr_preset(ExpressionPreset.LOW))
         self._btn_expr_med.clicked.connect(lambda: self._apply_expr_preset(ExpressionPreset.MEDIUM))
         self._btn_expr_high.clicked.connect(lambda: self._apply_expr_preset(ExpressionPreset.HIGH))
+        expr_row.addWidget(self._btn_expr_unlimited)
         expr_row.addWidget(self._btn_expr_low)
         expr_row.addWidget(self._btn_expr_med)
         expr_row.addWidget(self._btn_expr_high)
@@ -194,7 +208,7 @@ class ExtractWorkbenchTab(QWidget):
         expr_row.addWidget(self._expr_slider, stretch=1)
 
         self._expr_value_label = QLabel("0.50 (medium)")
-        self._expr_value_label.setMinimumWidth(105)
+        self._expr_value_label.setMinimumWidth(120)
         expr_row.addWidget(self._expr_value_label)
         ai_layout.addLayout(expr_row)
 
@@ -224,6 +238,7 @@ class ExtractWorkbenchTab(QWidget):
         sub_row1.addWidget(self._sub_strict_cb)
 
         self._hard_sub_cb = QCheckBox("传统 CV 硬字幕估算")
+        self._hard_sub_cb.toggled.connect(self._update_subtitle_controls_enabled)
         sub_row1.addWidget(self._hard_sub_cb)
 
         self._burn_sub_cb = QCheckBox("烧录软字幕到成图底部")
@@ -244,11 +259,15 @@ class ExtractWorkbenchTab(QWidget):
         sub_row2.addWidget(QLabel("或外挂字幕:"))
         self._ext_sub_edit = QLineEdit()
         self._ext_sub_edit.setPlaceholderText("可选 .ass / .srt 路径")
+        self._ext_sub_edit.textChanged.connect(self._update_subtitle_controls_enabled)
         sub_row2.addWidget(self._ext_sub_edit, stretch=1)
         browse_sub_btn = QPushButton("浏览...")
         browse_sub_btn.clicked.connect(self._choose_external_subtitle)
         sub_row2.addWidget(browse_sub_btn)
         sub_layout.addLayout(sub_row2)
+
+        self._sub_hint_label = QLabel("未检测到软字幕时将自动置灰并按无字幕情形处理。")
+        sub_layout.addWidget(self._sub_hint_label)
         form_root.addWidget(sub_group)
 
         # --- 区域 4：裁剪与导出格式（静态图 / GIF 动态切换，约束 4） ---
@@ -372,6 +391,13 @@ class ExtractWorkbenchTab(QWidget):
         self._run_btn.clicked.connect(self._on_start_extract)
         action_row.addWidget(self._run_btn, stretch=2)
 
+        self._clear_optional_btn = QPushButton("清空全部非必选项")
+        self._clear_optional_btn.setToolTip(
+            "一键将全部非必选项重置为不限制/不勾选，仅保留已填的输入视频与输出目录"
+        )
+        self._clear_optional_btn.clicked.connect(self.reset_optional_fields)
+        action_row.addWidget(self._clear_optional_btn, stretch=1)
+
         self._open_out_btn = QPushButton("打开输出目录")
         self._open_out_btn.setEnabled(False)
         self._open_out_btn.clicked.connect(self._open_output_folder)
@@ -453,37 +479,133 @@ class ExtractWorkbenchTab(QWidget):
         if is_gif and self._cb_human.isChecked() and not self._cb_animal.isChecked():
             self._cb_animal.setChecked(True)
 
+    def _on_subject_all_toggled(self, checked: bool) -> None:
+        """勾选「全部」时自动联动全选人物、动物、风景；取消时保持手动微调自由。"""
+        if self._syncing_subjects:
+            return
+        self._syncing_subjects = True
+        try:
+            if checked:
+                self._cb_human.setChecked(True)
+                self._cb_animal.setChecked(True)
+                self._cb_scenery.setChecked(True)
+        finally:
+            self._syncing_subjects = False
+
+    def _on_concrete_subject_toggled(self, _checked: bool) -> None:
+        """人物/动物/风景三项全勾时自动勾上「全部」，取消任意一项时自动取消「全部」。"""
+        if self._syncing_subjects:
+            return
+        self._syncing_subjects = True
+        try:
+            all_selected = (
+                self._cb_human.isChecked()
+                and self._cb_animal.isChecked()
+                and self._cb_scenery.isChecked()
+            )
+            self._cb_all.setChecked(all_selected)
+        finally:
+            self._syncing_subjects = False
+
     def _apply_expr_preset(self, preset: ExpressionPreset) -> None:
-        val = EXPRESSION_PRESET_VALUES[preset]
         self._syncing_expr = True
-        self._expr_slider.setValue(int(round(val * 100)))
-        self._expr_value_label.setText(f"{val:.2f} ({preset.value})")
-        self._syncing_expr = False
+        try:
+            if preset is ExpressionPreset.UNLIMITED:
+                self._expr_unlimited = True
+                self._expr_slider.setEnabled(False)
+                self._expr_value_label.setText("不区分 (unlimited)")
+            else:
+                self._expr_unlimited = False
+                self._expr_slider.setEnabled(True)
+                val = EXPRESSION_PRESET_VALUES[preset]
+                self._expr_slider.setValue(int(round(val * 100)))
+                self._expr_value_label.setText(f"{val:.2f} ({preset.value})")
+        finally:
+            self._syncing_expr = False
 
     def _on_expr_slider_changed(self, value: int) -> None:
         if self._syncing_expr:
             return
+        self._expr_unlimited = False
         pref = value / 100.0
         tag = "low" if pref <= 0.32 else ("high" if pref >= 0.68 else "medium")
         self._expr_value_label.setText(f"{pref:.2f} ({tag})")
+
+    def _has_subtitle_source(self) -> bool:
+        """判断当前是否检测到软字幕，或用户显式提供了外挂字幕/硬字幕估算。"""
+        return bool(
+            self._has_detected_soft_sub
+            or self._ext_sub_edit.text().strip()
+            or self._hard_sub_cb.isChecked()
+        )
+
+    def _update_subtitle_controls_enabled(self) -> None:
+        """未检测到字幕时将字幕筛选栏置灰不可点，并默认按无字幕情形处理。"""
+        enabled = self._has_subtitle_source()
+        self._sub_mode_combo.setEnabled(enabled)
+        self._sub_strict_cb.setEnabled(enabled)
+        self._burn_sub_cb.setEnabled(enabled)
+        if not enabled:
+            self._sub_hint_label.setText(
+                "未检测到软字幕：字幕筛选已自动置灰，默认按无字幕情形处理（如需启用可手动选外挂字幕或勾选硬字幕估算）。"
+            )
+        elif self._has_detected_soft_sub:
+            self._sub_hint_label.setText("已检测到可用软字幕，可自由选择筛选模式与烧录选项。")
+        elif self._ext_sub_edit.text().strip():
+            self._sub_hint_label.setText("已指定外挂字幕文件，字幕筛选与烧录已启用。")
+        else:
+            self._sub_hint_label.setText("已开启传统 CV 硬字幕估算，字幕筛选模式已启用。")
+
+    def reset_optional_fields(self) -> None:
+        """一键清空全部非必选项（仅保留输入视频与输出目录），所有可选过滤重置为不限制。"""
+        self._start_edit.clear()
+        self._end_edit.clear()
+        self._max_export_spin.setValue(0)
+        self._emotions_edit.clear()
+        self._ext_sub_edit.clear()
+        self._sub_track_combo.setCurrentIndex(0)
+        self._sub_strict_cb.setChecked(False)
+        self._hard_sub_cb.setChecked(False)
+        self._burn_sub_cb.setChecked(False)
+        unlimited_sub_idx = self._sub_mode_combo.findData(SubtitleMode.UNLIMITED)
+        if unlimited_sub_idx >= 0:
+            self._sub_mode_combo.setCurrentIndex(unlimited_sub_idx)
+
+        self._cb_all.setChecked(True)
+        self._apply_expr_preset(ExpressionPreset.UNLIMITED)
+
+        self._crop_subject_cb.setChecked(False)
+        self._static_ratio_combo.setCurrentText("")
+        self._gif_mb_spin.setValue(0.0)
+        self._single_clip_cb.setChecked(False)
+        self._auto_db_cb.setChecked(False)
+        self._update_subtitle_controls_enabled()
+        self._status_label.setText(
+            "已清空全部非必选项（仅保留输入视频与输出目录，全部按不限制/不区分处理）。"
+        )
 
     def append_log(self, line: str) -> None:
         """向底部实时日志框追加一行日志。"""
         self._log_box.appendPlainText(line)
 
     # ------------------------------------------------------------------
-    # 内嵌多轨字幕扫描
+    # 内嵌多轨字幕 + 同目录外挂字幕扫描
     # ------------------------------------------------------------------
 
     def _probe_embedded_subtitles(self) -> None:
         video_text = self._video_edit.text().strip()
         if not video_text or not Path(video_text).is_file():
+            self._has_detected_soft_sub = False
+            self._update_subtitle_controls_enabled()
             return
         if self._probe_worker is not None and self._probe_worker.isRunning():
             return
 
-        self._status_label.setText("正在扫描视频内嵌字幕轨道...")
-        worker = FunctionWorker(list_embedded_subtitles, video_text, parent=self)
+        def _probe_all(vpath: str) -> tuple[list[EmbeddedSubtitleStreamInfo], Path | None]:
+            return (list_embedded_subtitles(vpath), discover_external_subtitle(vpath))
+
+        self._status_label.setText("正在扫描视频内嵌字幕轨道与同目录外挂字幕...")
+        worker = FunctionWorker(_probe_all, video_text, parent=self)
         worker.succeeded.connect(self._on_subtitles_probed)
         worker.failed.connect(
             lambda msg, _tb: self._status_label.setText(f"字幕轨扫描提示: {msg}")
@@ -491,7 +613,11 @@ class ExtractWorkbenchTab(QWidget):
         self._probe_worker = worker
         worker.start()
 
-    def _on_subtitles_probed(self, streams: list[EmbeddedSubtitleStreamInfo]) -> None:
+    def _on_subtitles_probed(
+        self,
+        probe_result: tuple[list[EmbeddedSubtitleStreamInfo], Path | None],
+    ) -> None:
+        streams, sidecar = probe_result
         self._sub_track_combo.clear()
         self._sub_track_combo.addItem("自动优选（简中 > 繁中 > 日文，避让注释轨）", None)
         best = select_best_embedded_subtitle(streams)
@@ -500,11 +626,22 @@ class ExtractWorkbenchTab(QWidget):
             if best is not None and st.stream_index == best.stream_index:
                 label += " [推荐]"
             self._sub_track_combo.addItem(label, st.stream_index)
-        self._status_label.setText(
-            f"已探测到 {len(streams)} 条内嵌字幕轨（默认自动优选，可在下拉框手动切轨）。"
-            if streams
-            else "未检测到容器内嵌字幕轨（如有同目录同名外挂字幕将自动加载）。"
-        )
+
+        self._has_detected_soft_sub = (best is not None) or (sidecar is not None)
+        self._update_subtitle_controls_enabled()
+
+        if best is not None:
+            self._status_label.setText(
+                f"已探测到 {len(streams)} 条内嵌字幕轨（默认推荐轨 #{best.stream_index}，可在下拉框手动切轨）。"
+            )
+        elif sidecar is not None:
+            self._status_label.setText(f"已自动发现同目录外挂字幕：{sidecar.name}。")
+        elif streams:
+            self._status_label.setText(
+                f"检测到 {len(streams)} 条位图字幕轨（如蓝光 PGS），无文本软字幕，默认按无字幕处理。"
+            )
+        else:
+            self._status_label.setText("未检测到软字幕：字幕筛选栏已自动置灰，默认按无字幕情形处理。")
 
     # ------------------------------------------------------------------
     # 组装任务规格并启动后台提取
@@ -533,13 +670,26 @@ class ExtractWorkbenchTab(QWidget):
                 subjects.append(SubjectCategory.SCENERY)
 
         pref = self._expr_slider.value() / 100.0
-        preset = (
-            ExpressionPreset.LOW
-            if pref <= 0.32
-            else (ExpressionPreset.HIGH if pref >= 0.68 else ExpressionPreset.MEDIUM)
-        )
+        if self._expr_unlimited:
+            preset = ExpressionPreset.UNLIMITED
+            pref = EXPRESSION_PRESET_VALUES[ExpressionPreset.UNLIMITED]
+        else:
+            preset = (
+                ExpressionPreset.LOW
+                if pref <= 0.32
+                else (ExpressionPreset.HIGH if pref >= 0.68 else ExpressionPreset.MEDIUM)
+            )
         max_exp = self._max_export_spin.value()
         max_mb = self._gif_mb_spin.value()
+
+        sub_enabled = self._has_subtitle_source()
+        effective_sub_mode = (
+            SubtitleMode(self._sub_mode_combo.currentData())
+            if sub_enabled
+            else SubtitleMode.UNLIMITED
+        )
+        effective_sub_strict = self._sub_strict_cb.isChecked() if sub_enabled else False
+        effective_burn_sub = self._burn_sub_cb.isChecked() if sub_enabled else False
 
         return ExtractTaskSpec(
             mode=(
@@ -554,25 +704,25 @@ class ExtractWorkbenchTab(QWidget):
             expression_preset=preset,
             expression_preference=pref,
             emotions_text=self._emotions_edit.text().strip(),
-            subtitle_mode=self._sub_mode_combo.currentData(),
-            subtitle_strict=self._sub_strict_cb.isChecked(),
+            subtitle_mode=effective_sub_mode,
+            subtitle_strict=effective_sub_strict,
             external_subtitle_path=self._ext_sub_edit.text().strip(),
             embedded_subtitle_track=self._sub_track_combo.currentData(),
             detect_hard_subtitle=self._hard_sub_cb.isChecked(),
-            burn_subtitle=self._burn_sub_cb.isChecked(),
+            burn_subtitle=effective_burn_sub,
             start_sec=self._parse_optional_float(self._start_edit.text(), "起始秒"),
             end_sec=self._parse_optional_float(self._end_edit.text(), "结束秒"),
-            analysis_preset=self._preset_combo.currentData(),
-            device_preference=self._device_combo.currentData(),
+            analysis_preset=AnalysisPreset(self._preset_combo.currentData()),
+            device_preference=DevicePreference(self._device_combo.currentData()),
             max_exports=max_exp if max_exp > 0 else None,
-            image_format=self._img_fmt_combo.currentData(),
+            image_format=ImageFormat(self._img_fmt_combo.currentData()),
             crop_subject=self._crop_subject_cb.isChecked(),
             aspect_ratio=self._static_ratio_combo.currentText().strip(),
             crop_padding=float(self._padding_spin.value()),
-            crop_strategy=self._crop_strategy_combo.currentData(),
+            crop_strategy=CropTargetStrategy(self._crop_strategy_combo.currentData()),
             crop_target_index=int(self._target_index_spin.value()),
-            animated_format=self._anim_fmt_combo.currentData(),
-            gif_crop_mode=self._gif_mode_combo.currentData(),
+            animated_format=AnimatedFormat(self._anim_fmt_combo.currentData()),
+            gif_crop_mode=GifCropMode(self._gif_mode_combo.currentData()),
             gif_fps=int(self._gif_fps_spin.value()),
             gif_max_duration_sec=float(self._gif_dur_spin.value()),
             gif_max_width=int(self._gif_size_spin.value()),

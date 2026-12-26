@@ -26,17 +26,19 @@ EnumT = TypeVar("EnumT", bound=Enum)
 
 
 class ExpressionPreset(str, Enum):
-    """表情夸张程度三档快捷预设（仅用于筛选偏好）。"""
+    """表情夸张程度快捷预设（仅用于筛选偏好，含不区分模式）。"""
 
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    UNLIMITED = "unlimited"
 
 
 EXPRESSION_PRESET_VALUES: dict[ExpressionPreset, float] = {
     ExpressionPreset.LOW: 0.15,
     ExpressionPreset.MEDIUM: 0.50,
     ExpressionPreset.HIGH: 0.85,
+    ExpressionPreset.UNLIMITED: 0.50,
 }
 
 
