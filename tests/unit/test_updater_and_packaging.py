@@ -122,6 +122,17 @@ def test_gplv3_license_and_packaging_manifests_integrity() -> None:
     assert "license=('GPL-3.0-or-later')" in pkgbuild
     assert "'ffmpeg'" in pkgbuild
     assert "'pyside6'" in pkgbuild
+    # 确保源码版 PKGBUILD 不再声明 AUR 专属包，纯 makepkg -si 即可通过官方仓库解析依赖
+    assert "'python-pysubs2'" not in pkgbuild
+    assert "'python-scenedetect'" not in pkgbuild
+    assert "'python-click'" in pkgbuild
+    assert "'python-platformdirs'" in pkgbuild
+    assert "'python-tqdm'" in pkgbuild
+
+    pkgbuild_bin = (PROJECT_ROOT / "packaging" / "arch" / "PKGBUILD-bin").read_text(encoding="utf-8")
+    assert "pkgname=anime-meme-studio-bin" in pkgbuild_bin
+    assert "license=('GPL-3.0-or-later')" in pkgbuild_bin
+    assert "'ffmpeg'" in pkgbuild_bin
 
     desktop = (
         PROJECT_ROOT / "packaging" / "linux" / "anime-meme-studio.desktop"
