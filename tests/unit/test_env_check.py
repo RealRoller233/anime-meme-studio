@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from anime_meme.core import ffmpeg_utils
 from anime_meme.core.env_check import check_environment
 
 
@@ -34,6 +35,7 @@ def test_check_environment_when_ffmpeg_unavailable(
 ) -> None:
     """模拟系统缺少 ffmpeg 时，ffmpeg_available 应为 False。"""
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(ffmpeg_utils, "_discover_fallback_ffmpeg", lambda _sys: None)
 
     result = check_environment()
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from anime_meme.core import ffmpeg_utils
 from anime_meme.core.env_check import check_environment
 from anime_meme.core.ffmpeg_utils import (
     FFMPEG_PATH_ENV,
@@ -71,8 +72,9 @@ def test_ffmpeg_resolution_priority_and_env_check_integration(
     fake_ffmpeg_env.write_bytes(b"fake-bin-env")
 
     try:
-        # 模拟系统 PATH 无 ffmpeg（如未配环境变量的 Windows）
+        # 模拟系统 PATH 与平台常见目录均无 ffmpeg（避免 macOS Homebrew / Windows Choco 宿主机干扰）
         monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+        monkeypatch.setattr(ffmpeg_utils, "_discover_fallback_ffmpeg", lambda _sys: None)
         assert resolve_ffmpeg_binary() is None
         assert check_environment()["ffmpeg_available"] is False
 
@@ -154,7 +156,11 @@ def test_ffmpeg_windows_quoted_path_unzipped_dir_and_winget_autodiscovery(
     wg_exe.parent.mkdir(parents=True)
     wg_exe.write_bytes(b"winget-ffmpeg")
     monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setenv("ProgramData", str(tmp_path / "ProgramData"))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "ProgramFiles"))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "ProgramFilesX86"))
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(ffmpeg_utils, "_read_windows_registry_paths", lambda: [])
 
     found_win = resolve_ffmpeg_binary(system="Windows")
     assert found_win == str(wg_exe.resolve())

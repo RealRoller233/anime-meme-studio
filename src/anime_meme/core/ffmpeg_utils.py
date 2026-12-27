@@ -131,25 +131,16 @@ def _read_windows_registry_paths() -> list[Path]:
     return dirs
 
 
-def _discover_platform_ffmpeg(*, system: str | None = None) -> str | None:
-    """跨平台自动探测系统已安装的 FFmpeg（兼容 Windows 常见安装方式与 macOS Homebrew）。"""
-    sys_name = system if system is not None else platform.system()
-
-    # 1. 标准 PATH 探测
-    which_names = ("ffmpeg.exe", "ffmpeg") if sys_name == "Windows" else ("ffmpeg",)
-    for cmd_name in which_names:
-        found = shutil.which(cmd_name)
-        if found:
-            return found
-
-    # 2. 冻结应用同级目录（便于用户把便携 ffmpeg.exe 直接丢进软件根目录）
+def _discover_fallback_ffmpeg(sys_name: str) -> str | None:
+    """当标准 PATH 未命中时，执行跨平台深度探测（冻结目录、Windows 包管理器/注册表、macOS Homebrew）。"""
+    # 1. 冻结应用同级目录（便于用户把便携 ffmpeg.exe 直接丢进软件根目录）
     if getattr(sys, "frozen", False):
         app_dir = Path(sys.executable).resolve().parent
         found_near = _search_ffmpeg_in_dir(app_dir)
         if found_near is not None:
             return str(found_near)
 
-    # 3. Windows 深度自动探测（注册表 Path + winget / scoop / choco / 常见解压目录）
+    # 2. Windows 深度自动探测（注册表 Path + winget / scoop / choco / 常见解压目录）
     if sys_name == "Windows":
         for reg_dir in _read_windows_registry_paths():
             cand = reg_dir / "ffmpeg.exe"
@@ -190,7 +181,7 @@ def _discover_platform_ffmpeg(*, system: str | None = None) -> str | None:
                 pass
         return None
 
-    # 4. macOS 常见安装路径（Finder 启动 .app 默认不含 Homebrew PATH）
+    # 3. macOS 常见安装路径（Finder 启动 .app 默认不含 Homebrew PATH）
     if sys_name == "Darwin":
         mac_candidates = (
             Path("/opt/homebrew/bin/ffmpeg"),
@@ -202,6 +193,21 @@ def _discover_platform_ffmpeg(*, system: str | None = None) -> str | None:
                 return str(cand.resolve())
 
     return None
+
+
+def _discover_platform_ffmpeg(*, system: str | None = None) -> str | None:
+    """跨平台自动探测系统已安装的 FFmpeg（兼容 Windows 常见安装方式与 macOS Homebrew）。"""
+    sys_name = system if system is not None else platform.system()
+
+    # 1. 标准 PATH 探测
+    which_names = ("ffmpeg.exe", "ffmpeg") if sys_name == "Windows" else ("ffmpeg",)
+    for cmd_name in which_names:
+        found = shutil.which(cmd_name)
+        if found:
+            return found
+
+    # 2. 平台深度回退探测
+    return _discover_fallback_ffmpeg(sys_name)
 
 
 def get_configured_ffmpeg_path(*, settings_path: str | Path | None = None) -> str:
