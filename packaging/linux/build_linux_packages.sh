@@ -99,13 +99,14 @@ fi
 if command -v rpmbuild >/dev/null 2>&1; then
   RPM_TOP="${ROOT_DIR}/build/rpmbuild"
   rm -rf "${RPM_TOP}"
-  mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+  mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,TMP}
   cp -a "${BUNDLE_DIR}" "${RPM_TOP}/SOURCES/anime-meme-studio"
   cp "${ROOT_DIR}/packaging/linux/anime-meme-studio.desktop" "${RPM_TOP}/SOURCES/"
   cp "${ROOT_DIR}/LICENSE" "${RPM_TOP}/SOURCES/"
   cp "${ROOT_DIR}/packaging/linux/anime-meme-studio.rpm.spec" "${RPM_TOP}/SPECS/"
   rpmbuild -bb \
     --define "_topdir ${RPM_TOP}" \
+    --define "_tmppath ${RPM_TOP}/TMP" \
     --define "app_version ${VERSION}" \
     "${RPM_TOP}/SPECS/anime-meme-studio.rpm.spec"
   find "${RPM_TOP}/RPMS" -name '*.rpm' -exec cp {} "${OUT_DIR}/" \;

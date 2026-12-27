@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 7（Release 发布准备、GPLv3 开源协议、帮助/关于/更新检查与多平台打包分发）已完成**（分支 `ai/phase7-release-and-packaging`），Phase 1 ~ Phase 7 完整规划已全部闭环，审查合并后即可打 Tag 正式发布首个 Release！
+- **当前阶段**：**Phase 7（PR #20 已合并）+ Arch Linux 源码版 `PKGBUILD` 去 AUR 依赖修复已完成**（分支 `ai/fix-arch-pkgbuild`）
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #19 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #20 已合并）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实

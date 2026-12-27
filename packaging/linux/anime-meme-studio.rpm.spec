@@ -1,3 +1,8 @@
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%define _build_id_links none
+%define _binary_payload w2.zstdio
+
 Name:           anime-meme-studio
 Version:        %{?app_version}%{!?app_version:0.1.0}
 Release:        1%{?dist}
