@@ -2,7 +2,7 @@
 # 用法（在项目根目录 PowerShell 中执行）：
 #   .\packaging\windows\build_windows.ps1 -Version 0.1.0
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.2.0"
 )
 
 $ErrorActionPreference = "Stop"

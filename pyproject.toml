@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anime-meme-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cross-platform AI anime meme generator studio"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -13,7 +13,7 @@ dependencies = [
     "Pillow>=11.2",
     "PyYAML>=6.0",
     "av>=13.0",
-    "huggingface-hub>=0.25",
+    "certifi>=2024.0",
     "numpy>=1.26",
     "onnxruntime>=1.19",
     "pysubs2>=1.7",

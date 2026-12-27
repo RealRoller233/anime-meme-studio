@@ -19,7 +19,13 @@ from anime_meme.core.anime_ai.detectors import (
     preprocess_wd_tagger,
     unletterbox_boxes,
 )
-from anime_meme.core.anime_ai.registry import BUILTIN_MODELS, ModelManager, get_model_spec
+from anime_meme.core.anime_ai.registry import (
+    BUILTIN_MODELS,
+    ModelManager,
+    build_model_file_url,
+    get_model_spec,
+)
+from anime_meme.core.progress import ProgressEvent
 from anime_meme.core.anime_ai.runtime import CPU_PROVIDER, resolve_providers
 from anime_meme.core.config import DevicePreference
 from anime_meme.core.exceptions import ConfigError, DependencyError
@@ -75,6 +81,60 @@ def test_model_manager_status_and_missing_guidance(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError):
         get_model_spec("non_existent_model")
+
+
+def test_model_manager_stdlib_streaming_download_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证纯标准库 HTTPS 流式下载模型（零 huggingface_hub/uv 依赖）、镜像 URL 与真实进度回调。"""
+    import io
+    import urllib.request
+
+    url = build_model_file_url(
+        "deepghs/anime_face_detection",
+        "face_detect_v1.4_s/model.onnx",
+        endpoint="https://hf-mirror.com/",
+    )
+    assert url == "https://hf-mirror.com/deepghs/anime_face_detection/resolve/main/face_detect_v1.4_s/model.onnx"
+
+    payload = b"ONNX-BINARY-DATA" * 1024
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self._buf = io.BytesIO(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: object, timeout: float = 30.0, context: object = None) -> _FakeResp:
+        seen_urls.append(getattr(req, "full_url", str(req)))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    events: list[ProgressEvent] = []
+    mgr = ModelManager(models_dir=tmp_path / "user_models")
+    paths = mgr.download_model(
+        "anime_face",
+        endpoint="https://hf-mirror.com",
+        progress_callback=events.append,
+    )
+    assert len(paths) == 1
+    assert paths[0].exists()
+    assert paths[0].read_bytes() == payload
+    # 原子落盘后不应残留 .part 临时文件
+    assert not paths[0].with_name(paths[0].name + ".part").exists()
+    assert seen_urls == [url]
+    assert events and events[-1].overall_percent == 100.0
+    assert mgr.check_status("anime_face").installed is True
 
 
 def test_letterbox_and_unletterbox_exact_coordinate_roundtrip() -> None:

@@ -14,7 +14,7 @@
 # - 开源 AI 模型权重不随包内嵌，首次运行后在「环境与模型管理」页按需下载。
 
 pkgname=anime-meme-studio
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Cross-platform AI anime meme generator studio (static images, dynamic GIFs, subtitles & character clustering)"
 arch=('any')
@@ -25,7 +25,6 @@ depends=(
   'python>=3.10'
   'python-av'
   'python-click'
-  'python-huggingface-hub'
   'python-numpy'
   'python-onnxruntime'
   'python-opencv'

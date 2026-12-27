@@ -27,8 +27,8 @@ class UserSettings:
     """持久化用户级偏好设置。"""
 
     ffmpeg_path: str = ""
-    models_dir: str = "models"
-    last_db_path: str = "library.db"
+    models_dir: str = ""
+    last_db_path: str = ""
     hf_endpoint: str = ""
     auto_check_updates: bool = False
 
@@ -66,8 +66,8 @@ def load_user_settings(path: str | Path | None = None) -> UserSettings:
 
     return UserSettings(
         ffmpeg_path=str(raw.get("ffmpeg_path") or "").strip(),
-        models_dir=str(raw.get("models_dir") or "models").strip() or "models",
-        last_db_path=str(raw.get("last_db_path") or "library.db").strip() or "library.db",
+        models_dir=str(raw.get("models_dir") or "").strip(),
+        last_db_path=str(raw.get("last_db_path") or "").strip(),
         hf_endpoint=str(raw.get("hf_endpoint") or "").strip(),
         auto_check_updates=bool(raw.get("auto_check_updates", False)),
     )

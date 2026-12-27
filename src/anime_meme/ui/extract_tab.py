@@ -36,6 +36,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from anime_meme.core.app_paths import (
+    get_default_library_db_path,
+    get_default_output_dir,
+    resolve_effective_models_dir,
+)
 from anime_meme.core.config import (
     EXPRESSION_PRESET_VALUES,
     AnalysisPreset,
@@ -55,6 +60,7 @@ from anime_meme.core.subtitle import (
     list_embedded_subtitles,
     select_best_embedded_subtitle,
 )
+from anime_meme.core.user_settings import load_user_settings
 from anime_meme.ui.state import (
     ExtractMode,
     ExtractTaskSpec,
@@ -83,9 +89,14 @@ class ExtractWorkbenchTab(QWidget):
         self._has_detected_soft_sub = False
         self._sub_controls_were_enabled = False
         self._saved_active_sub_mode: SubtitleMode = SubtitleMode.SPECIAL_PRIORITY
+        self._models_dir = str(resolve_effective_models_dir(load_user_settings().models_dir))
         self._build_ui()
         self._update_mode_visibility()
         self._update_subtitle_controls_enabled()
+
+    def set_models_dir(self, models_dir: str) -> None:
+        """同步来自「环境与模型管理」页的本地模型目录设置。"""
+        self._models_dir = str(resolve_effective_models_dir(models_dir))
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -111,7 +122,7 @@ class ExtractWorkbenchTab(QWidget):
         io_grid.addWidget(browse_video_btn, 0, 2)
 
         io_grid.addWidget(QLabel("输出目录:"), 1, 0)
-        self._out_dir_edit = QLineEdit("output")
+        self._out_dir_edit = QLineEdit(str(get_default_output_dir()))
         io_grid.addWidget(self._out_dir_edit, 1, 1)
         browse_out_btn = QPushButton("选择目录...")
         browse_out_btn.clicked.connect(self._choose_output_dir)
@@ -399,7 +410,7 @@ class ExtractWorkbenchTab(QWidget):
         self._auto_db_cb = QCheckBox("提取完成后自动入库 SQLite 素材库:")
         self._auto_db_cb.setChecked(True)
         db_row.addWidget(self._auto_db_cb)
-        self._db_path_edit = QLineEdit("library.db")
+        self._db_path_edit = QLineEdit(str(get_default_library_db_path()))
         db_row.addWidget(self._db_path_edit, stretch=1)
         form_root.addLayout(db_row)
 
@@ -814,6 +825,7 @@ class ExtractWorkbenchTab(QWidget):
             end_sec=self._parse_optional_float(self._end_edit.text(), "结束秒"),
             analysis_preset=AnalysisPreset(self._preset_combo.currentData()),
             device_preference=DevicePreference(self._device_combo.currentData()),
+            models_dir=self._models_dir,
             max_exports=max_exp if max_exp > 0 else None,
             image_format=ImageFormat(self._img_fmt_combo.currentData()),
             crop_subject=self._crop_subject_cb.isChecked(),

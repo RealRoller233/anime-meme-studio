@@ -67,7 +67,7 @@ _USER_GUIDE_MARKDOWN = """\
 
 ## 4. 常见问题排查
 - **GIF 导出失败提示缺少 FFmpeg**：Linux 请用发行版包管理器安装 `ffmpeg`；Windows / macOS 请在「环境与模型管理」页手动指定 `ffmpeg` 可执行文件。
-- **如何提速**：Phase 6 已默认开启 ONNX 微批推理（Batch=8）与有界并发 GIF 编码；拥有 NVIDIA 独显的用户可在 `.venv` 中安装 `onnxruntime-gpu` 进一步获得 CUDA 加速。
+- **如何提速**：已默认开启 ONNX 微批推理（Batch=8）与有界并发 GIF 编码；Linux / Windows 拥有 NVIDIA 独显的用户可通过系统或对应 GPU 推理包开启 CUDA / DirectML 加速。
 """
 
 
@@ -100,7 +100,7 @@ def _build_about_and_licenses_markdown() -> str:
 | Pillow | 静态图与动画 WebP 编码导出 | MIT-CMU |
 | pysubs2 | ASS / SSA / SRT 软字幕解析 | MIT |
 | NumPy & PyYAML | 数值计算、层次聚类与配置解析 | BSD-3-Clause / MIT |
-| huggingface-hub | 模型按需下载与校验 | Apache-2.0 |
+| Python 标准库 HTTPS | 零外部依赖流式模型下载与更新检查 | PSF-2.0 |
 
 ---
 

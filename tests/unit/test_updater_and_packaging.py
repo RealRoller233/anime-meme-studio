@@ -11,6 +11,13 @@ from pathlib import Path
 import pytest
 import yaml
 
+from anime_meme.core.app_paths import (
+    DATA_DIR_ENV,
+    get_default_library_db_path,
+    get_default_models_dir,
+    get_default_output_dir,
+    get_user_data_dir,
+)
 from anime_meme.core.updater import (
     APP_LICENSE_SPDX,
     check_for_updates,
@@ -128,11 +135,33 @@ def test_gplv3_license_and_packaging_manifests_integrity() -> None:
     assert "'python-click'" in pkgbuild
     assert "'python-platformdirs'" in pkgbuild
     assert "'python-tqdm'" in pkgbuild
+    assert "'python-huggingface-hub'" not in pkgbuild
 
     pkgbuild_bin = (PROJECT_ROOT / "packaging" / "arch" / "PKGBUILD-bin").read_text(encoding="utf-8")
     assert "pkgname=anime-meme-studio-bin" in pkgbuild_bin
     assert "license=('GPL-3.0-or-later')" in pkgbuild_bin
     assert "'ffmpeg'" in pkgbuild_bin
+
+    release_text = (PROJECT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "innosetup" in release_text
+
+
+def test_app_paths_system_level_install_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证脱离源码开发目录后（如 Windows/macOS 系统级安装）自动切至用户可写数据目录。"""
+    monkeypatch.delenv(DATA_DIR_ENV, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "WinLocal"))
+    assert get_user_data_dir(system="Windows") == tmp_path / "WinLocal" / "AnimeMemeStudio"
+    assert "Application Support" in str(get_user_data_dir(system="Darwin"))
+
+    # 模拟从非仓库目录（如 C:\Program Files 或 /Applications）启动
+    non_dev_cwd = tmp_path / "installed_dir"
+    non_dev_cwd.mkdir()
+    monkeypatch.setenv(DATA_DIR_ENV, str(tmp_path / "user_data"))
+    assert get_default_models_dir(cwd=non_dev_cwd) == tmp_path / "user_data" / "models"
+    assert get_default_library_db_path(cwd=non_dev_cwd) == tmp_path / "user_data" / "library.db"
+    assert get_default_output_dir(cwd=non_dev_cwd).name == "AnimeMemeStudio"
 
     desktop = (
         PROJECT_ROOT / "packaging" / "linux" / "anime-meme-studio.desktop"

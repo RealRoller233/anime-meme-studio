@@ -30,6 +30,8 @@ if LICENSE_FILE.exists():
 binaries = []
 hiddenimports = [
     "anime_meme.cli",
+    "anime_meme.core.app_paths",
+    "anime_meme.core.updater",
     "anime_meme.ui.app",
     "anime_meme.ui.main_window",
     "anime_meme.ui.extract_tab",
@@ -38,7 +40,7 @@ hiddenimports = [
     "anime_meme.ui.help_tab",
 ]
 
-for pkg in ("onnxruntime", "av", "cv2", "scenedetect", "pysubs2"):
+for pkg in ("onnxruntime", "av", "cv2", "scenedetect", "pysubs2", "certifi"):
     try:
         binaries += collect_dynamic_libs(pkg)
     except Exception:
@@ -107,8 +109,8 @@ if sys.platform == "darwin":
         icon=None,
         bundle_identifier="io.github.realroller233.animememestudio",
         info_plist={
-            "CFBundleShortVersionString": "0.1.0",
-            "CFBundleVersion": "0.1.0",
+            "CFBundleShortVersionString": "0.2.0",
+            "CFBundleVersion": "0.2.0",
             "NSHighResolutionCapable": True,
         },
     )

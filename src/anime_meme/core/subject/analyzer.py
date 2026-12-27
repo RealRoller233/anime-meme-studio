@@ -338,8 +338,8 @@ class OnnxSubjectAnalyzer:
 
         if face_detector is None and head_detector is None and tagger is None:
             raise DependencyError(
-                "本地 models/ 目录尚未下载任何 AI 模型。"
-                "请先运行 `.venv/bin/anime-meme models download --model anime_face`（或 `--model all`）下载模型。"
+                "本地尚未下载任何 AI 模型。请在桌面端「环境与模型管理」页点击一键下载，"
+                "或在命令行执行 `anime-meme models download --model all`。"
             )
 
         logger.info(

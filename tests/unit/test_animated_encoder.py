@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from anime_meme.core import ffmpeg_utils
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
 from anime_meme.core.encoding import animated_encoder, encode_animated_frames
 from anime_meme.core.exceptions import ConfigError, DependencyError, ExportError
@@ -143,5 +144,6 @@ def test_encode_animated_error_handling(
         encode_animated_frames([], tmp_path / "empty.gif")
 
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(ffmpeg_utils, "_discover_fallback_ffmpeg", lambda _sys: None)
     with pytest.raises(DependencyError):
         encode_animated_frames(_make_animation_frames(2), tmp_path / "no_ffmpeg.gif")

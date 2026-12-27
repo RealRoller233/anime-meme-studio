@@ -42,7 +42,7 @@ def _import_onnxruntime() -> Any:
         return importlib.import_module("onnxruntime")
     except ImportError as exc:
         raise DependencyError(
-            "未安装 onnxruntime，请先在项目虚拟环境中安装依赖（uv pip install -e '.[dev]'）。"
+            "未安装 onnxruntime 推理引擎，无法运行本地 AI 模型。"
         ) from exc
 
 
