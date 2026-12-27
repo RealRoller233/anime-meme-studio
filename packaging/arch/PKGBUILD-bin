@@ -9,7 +9,7 @@
 
 pkgname=anime-meme-studio-bin
 _pkgname=anime-meme-studio
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Cross-platform AI anime meme generator studio (pre-built binary, static images, GIFs & character clustering)"
 arch=('x86_64')

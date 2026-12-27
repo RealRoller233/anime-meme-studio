@@ -1,6 +1,6 @@
 ; Anime Meme Studio Windows Inno Setup 安装包脚本（GPL-3.0-or-later）
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 
 [Setup]

@@ -1,22 +1,35 @@
-"""开源 ONNX 动漫视觉模型注册表与本地管理器。
+"""开源 ONNX 动漫视觉模型注册表与纯标准库直连流式下载管理器。
 
-统一管理模型清单（含开源协议、仓库来源、预计体积）及本地 ``models/`` 存放路径。
-所有模型默认**不会**在分析阶段自动联网下载，必须由用户显式调用下载命令获取。
+统一管理模型清单（含开源协议、仓库来源、预计体积）及本地模型存放路径。
+完全基于 Python 标准库 ``urllib.request`` 流式分块下载（零 ``huggingface-hub`` / ``uv``
+运行时依赖），原生兼容 Windows 独立包、macOS ``.app``、Arch Linux ``PKGBUILD`` 及各 Linux
+发行版安装包，支持实时下载进度汇报、镜像站切换与 ``.part`` 原子落盘防损坏。
+
 属于纯 Python 核心层，严禁导入 PySide6。
 """
 
 from __future__ import annotations
 
-import importlib
 import os
-import shutil
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from anime_meme import __version__
+from anime_meme.core.app_paths import resolve_effective_models_dir
 from anime_meme.core.exceptions import ConfigError, DependencyError
 from anime_meme.core.logging_setup import get_logger
+from anime_meme.core.progress import ProgressCallback, ProgressTracker
 
 logger = get_logger(__name__)
+
+DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+CN_MIRROR_HF_ENDPOINT = "https://hf-mirror.com"
+_DOWNLOAD_CHUNK_BYTES = 256 * 1024  # 256 KB 流式分块
 
 
 @dataclass(frozen=True)
@@ -104,11 +117,107 @@ def get_model_spec(key: str) -> ModelSpec:
     return BUILTIN_MODELS[normalized]
 
 
-class ModelManager:
-    """本地 ``models/`` 模型目录检查与显式下载管理器。"""
+def build_model_file_url(
+    repo_id: str,
+    remote_file: str,
+    *,
+    endpoint: str | None = None,
+) -> str:
+    """构造 HuggingFace 或镜像站的直连文件下载 URL（``/resolve/main/...``）。"""
+    raw_base = (endpoint or os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT).strip()
+    base = (raw_base or DEFAULT_HF_ENDPOINT).rstrip("/")
+    quoted_file = urllib.parse.quote(remote_file.lstrip("/"), safe="/")
+    return f"{base}/{repo_id}/resolve/main/{quoted_file}"
 
-    def __init__(self, models_dir: str | Path = "models") -> None:
-        self._models_dir = Path(models_dir)
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """优先加载 certifi 根证书（兼容 Windows/macOS 冻结包），缺失时回退系统证书。"""
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _download_file_streaming(
+    url: str,
+    dest_path: Path,
+    *,
+    timeout_sec: float = 30.0,
+    max_retries: int = 3,
+    on_bytes: callable | None = None,  # type: ignore[valid-type]
+) -> None:
+    """使用纯标准库流式下载单个文件到 ``.part`` 临时文件并原子替换目标文件。"""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_name(dest_path.name + ".part")
+    ssl_ctx = _build_ssl_context()
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max(1, int(max_retries)) + 1):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"AnimeMemeStudio/{__version__}",
+                "Accept": "*/*",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec, context=ssl_ctx) as resp:
+                raw_len = resp.headers.get("Content-Length")
+                total_bytes = int(raw_len) if (raw_len and raw_len.isdigit()) else 0
+                downloaded = 0
+
+                with part_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if on_bytes is not None:
+                            on_bytes(downloaded, total_bytes)
+
+                if downloaded == 0:
+                    raise OSError("服务器返回空文件（0 字节）")
+                if total_bytes > 0 and downloaded < total_bytes:
+                    raise OSError(
+                        f"下载不完整：已接收 {downloaded} / {total_bytes} 字节"
+                    )
+
+            os.replace(part_path, dest_path)
+            return
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            if attempt < max_retries:
+                wait_sec = float(attempt)
+                logger.warning(
+                    "下载失败 (%s)，第 %d/%d 次重试（%.0fs 后）: %s",
+                    dest_path.name,
+                    attempt,
+                    max_retries,
+                    wait_sec,
+                    exc,
+                )
+                time.sleep(wait_sec)
+
+    assert last_exc is not None
+    raise last_exc
+
+
+class ModelManager:
+    """本地模型目录检查与纯标准库直连流式下载管理器。"""
+
+    def __init__(self, models_dir: str | Path | None = None) -> None:
+        if models_dir is None:
+            self._models_dir = resolve_effective_models_dir()
+        else:
+            self._models_dir = resolve_effective_models_dir(models_dir)
 
     @property
     def models_dir(self) -> Path:
@@ -124,14 +233,19 @@ class ModelManager:
         """返回指定模型各文件的本地预期路径映射（文件名 basename -> 本地路径）。"""
         spec = get_model_spec(key)
         base_dir = self._models_dir / spec.key
-        return {Path(remote_file).name: base_dir / Path(remote_file).name for remote_file in spec.files}
+        return {
+            Path(remote_file).name: base_dir / Path(remote_file).name
+            for remote_file in spec.files
+        }
 
     def check_status(self, key: str) -> ModelStatus:
         """检查单个模型在本地是否完整存在。"""
         spec = get_model_spec(key)
         paths = self.local_file_paths(key)
         missing = tuple(
-            name for name, path in paths.items() if not (path.exists() and path.is_file())
+            name
+            for name, path in paths.items()
+            if not (path.exists() and path.is_file() and path.stat().st_size > 0)
         )
         return ModelStatus(
             spec=spec,
@@ -153,10 +267,10 @@ class ModelManager:
                 f"模型 {spec.key} 不包含文件 {filename!r}，可用文件: {', '.join(paths.keys())}"
             )
         target = paths[filename]
-        if not (target.exists() and target.is_file()):
+        if not (target.exists() and target.is_file() and target.stat().st_size > 0):
             raise DependencyError(
                 f"缺少本地模型文件 {target}（{spec.display_name}，约 {spec.approx_size_mb} MB）。"
-                f"请先运行 `.venv/bin/anime-meme models download --model {spec.key}` 下载后再启用 AI 模式。"
+                f"请在桌面端「环境与模型管理」页点击下载，或在命令行运行 `anime-meme models download --model {spec.key}`。"
             )
         return target
 
@@ -166,62 +280,93 @@ class ModelManager:
         *,
         endpoint: str | None = None,
         force: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        timeout_sec: float = 30.0,
+        max_retries: int = 3,
     ) -> list[Path]:
-        """显式从 HuggingFace（或指定镜像站）下载模型文件到本地 ``models/`` 目录。
+        """使用纯标准库 HTTPS 流式下载模型文件到本地模型目录（无需 huggingface-hub 或 uv）。
 
         Args:
             key: 模型标识（如 ``"anime_face"``）。
             endpoint: 可选镜像地址（如 ``"https://hf-mirror.com"``）；
-                未提供时自动尊重环境变量 ``HF_ENDPOINT``。
+                未提供时自动尊重环境变量 ``HF_ENDPOINT``，默认走 HuggingFace 官方源。
             force: 若为 True，即使本地已存在也重新下载覆盖。
+            progress_callback: 可选实时下载进度回调（接收 ``ProgressEvent``）。
+            timeout_sec: 单次 HTTP 读超时（秒）。
+            max_retries: 网络瞬断时的最大重试次数。
 
         Returns:
             list[Path]: 下载完成后的本地文件路径列表。
 
         Raises:
-            DependencyError: 缺少 ``huggingface_hub`` 或网络下载失败时抛出。
+            DependencyError: 网络连接失败、权限不足或写入失败时抛出。
         """
         spec = get_model_spec(key)
+        target_dir = self.model_dir(key)
         try:
-            hf_hub = importlib.import_module("huggingface_hub")
-        except ImportError as exc:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
             raise DependencyError(
-                "未安装 huggingface-hub，无法下载模型，请先执行 uv pip install -e '.[dev]'。"
+                f"无法创建模型目录 {target_dir}: {exc}。请在「环境与模型管理」页选择一个当前用户有写入权限的模型目录。"
             ) from exc
 
-        target_dir = self.model_dir(key)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        resolved_endpoint = endpoint or os.environ.get("HF_ENDPOINT") or None
+        stage_weights = [
+            (f"file_{idx}", f"下载 {spec.key}/{Path(rf).name}", 1.0)
+            for idx, rf in enumerate(spec.files)
+        ]
+        tracker = ProgressTracker(progress_callback, stage_weights=stage_weights)
 
         downloaded_paths: list[Path] = []
-        for remote_file in spec.files:
+        for idx, remote_file in enumerate(spec.files):
+            stage_key = f"file_{idx}"
             local_name = Path(remote_file).name
             dest_path = target_dir / local_name
-            if not force and dest_path.exists() and dest_path.is_file():
+
+            if not force and dest_path.exists() and dest_path.is_file() and dest_path.stat().st_size > 0:
                 logger.info("模型文件已存在，跳过下载: %s", dest_path)
+                tracker.update(stage_key, 1, 1, message="本地已存在，跳过", force=True)
                 downloaded_paths.append(dest_path)
                 continue
 
-            logger.info(
-                "正在下载模型 %s -> %s (repo=%s)...",
-                spec.key,
-                remote_file,
-                spec.repo_id,
-            )
+            url = build_model_file_url(spec.repo_id, remote_file, endpoint=endpoint)
+            logger.info("正在流式下载模型 %s -> %s", spec.key, url)
+            tracker.update(stage_key, 0, 100, message=f"正在连接 {url.split('/')[2]} ...", force=True)
+
+            def _on_bytes(done_b: int, total_b: int, _sk: str = stage_key, _name: str = local_name) -> None:
+                done_mb = done_b / (1024 * 1024)
+                if total_b > 0:
+                    total_mb = total_b / (1024 * 1024)
+                    tracker.update(
+                        _sk,
+                        done_b,
+                        total_b,
+                        message=f"{_name} ({done_mb:.1f} / {total_mb:.1f} MB)",
+                    )
+                else:
+                    tracker.update(
+                        _sk,
+                        min(95, int(done_mb)),
+                        100,
+                        message=f"{_name} (已下载 {done_mb:.1f} MB)",
+                    )
+
             try:
-                cached = hf_hub.hf_hub_download(
-                    repo_id=spec.repo_id,
-                    filename=remote_file,
-                    endpoint=resolved_endpoint,
+                _download_file_streaming(
+                    url,
+                    dest_path,
+                    timeout_sec=timeout_sec,
+                    max_retries=max_retries,
+                    on_bytes=_on_bytes,
                 )
-                shutil.copy2(cached, dest_path)
             except Exception as exc:
                 raise DependencyError(
-                    f"下载模型 {spec.key} ({remote_file}) 失败: {exc}。"
-                    "若处于网络受限环境，可通过 --mirror https://hf-mirror.com 或设置 HF_ENDPOINT 重试。"
+                    f"下载模型 {spec.key} ({local_name}) 失败: {exc}。\n"
+                    f"提示：如网络访问 HuggingFace 受限，请在「镜像站」选择或填入 {CN_MIRROR_HF_ENDPOINT} 后重试。"
                 ) from exc
 
+            tracker.update(stage_key, 1, 1, message=f"{local_name} 下载完成", force=True)
             downloaded_paths.append(dest_path)
             logger.info("模型文件已就绪: %s", dest_path)
 
+        tracker.finish(f"模型 {spec.key} 已就绪")
         return downloaded_paths

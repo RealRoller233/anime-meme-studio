@@ -20,7 +20,10 @@ import av
 import pysubs2
 
 from anime_meme.core.exceptions import SubtitleError
-from anime_meme.core.ffmpeg_utils import resolve_ffmpeg_binary
+from anime_meme.core.ffmpeg_utils import (
+    resolve_ffmpeg_binary,
+    subprocess_no_window_kwargs,
+)
 from anime_meme.core.logging_setup import get_logger
 from anime_meme.core.subtitle.models import (
     EmbeddedSubtitleStreamInfo,
@@ -480,9 +483,11 @@ def extract_embedded_subtitle(
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             timeout=30,
+            **subprocess_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("抽取内嵌字幕流 0:s:%d 失败: %s", rel_idx, exc)

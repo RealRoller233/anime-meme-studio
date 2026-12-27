@@ -124,3 +124,37 @@ def test_verify_ffmpeg_binary_missing_and_mocked_version(
     assert ok2 is True
     assert resolved2 == str(fake_bin.resolve())
     assert "ffmpeg version 7.1-custom" in detail2
+
+
+def test_ffmpeg_windows_quoted_path_unzipped_dir_and_winget_autodiscovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Windows 解压目录自动钻取 bin/ffmpeg.exe、双引号路径清洗与 WinGet 自动探测。"""
+    settings_file = tmp_path / "win_settings.json"
+    monkeypatch.setenv(SETTINGS_PATH_ENV, str(settings_file))
+    monkeypatch.delenv(FFMPEG_PATH_ENV, raising=False)
+    set_configured_ffmpeg_path(None)
+
+    # 1. 模拟从官网解压后的目录结构：unzip_root/ffmpeg-7.1-essentials_build/bin/ffmpeg.exe
+    unzip_root = tmp_path / "unzip_root"
+    inner_bin = unzip_root / "ffmpeg-7.1-essentials_build" / "bin"
+    inner_bin.mkdir(parents=True)
+    exe = inner_bin / "ffmpeg.exe"
+    exe.write_bytes(b"fake-exe")
+
+    # 直接传带双引号的 exe 路径
+    assert resolve_ffmpeg_binary(f'"{exe}"') == str(exe.resolve())
+    # 传外层解压目录或二层目录均应自动定位到 bin/ffmpeg.exe
+    assert resolve_ffmpeg_binary(unzip_root) == str(exe.resolve())
+    assert resolve_ffmpeg_binary(unzip_root / "ffmpeg-7.1-essentials_build") == str(exe.resolve())
+
+    # 2. 模拟 Windows 系统 PATH 缺失但已通过 WinGet 安装 ffmpeg
+    local_app = tmp_path / "LocalAppData"
+    wg_exe = local_app / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
+    wg_exe.parent.mkdir(parents=True)
+    wg_exe.write_bytes(b"winget-ffmpeg")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+
+    found_win = resolve_ffmpeg_binary(system="Windows")
+    assert found_win == str(wg_exe.resolve())

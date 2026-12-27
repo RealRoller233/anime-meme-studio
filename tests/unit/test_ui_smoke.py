@@ -334,12 +334,18 @@ def test_library_tab_and_custom_ffmpeg_ui_offscreen(
         lib.reset_filters()
         assert lib._grid.count() == 2
 
-        # 验证环境页自定义 FFmpeg 路径栏：无效路径拦截 + 空路径恢复自动探测
+        # 验证环境页自定义 FFmpeg 路径栏：无效路径拦截 + 模型目录跨标签同步
         ok_bad, msg_bad = window.models_tab.apply_ffmpeg_path(
             str(tmp_path / "missing_ffmpeg.exe"), persist=True
         )
         assert ok_bad is False
         assert "不存在" in msg_bad
+
+        custom_models = tmp_path / "shared_models"
+        window.models_tab._models_dir_edit.setText(str(custom_models))
+        window.models_tab._on_models_dir_edited()
+        assert window.extract_tab._models_dir == str(custom_models)
+        assert window.library_tab._models_dir == str(custom_models)
 
         # 验证第 4 标签页「帮助与关于」：自动检查更新开关持久化与新版本结果展示
         help_tab = window.help_tab

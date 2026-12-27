@@ -39,8 +39,10 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self.models_tab, "环境与模型管理")
         self._tabs.addTab(self.help_tab, "帮助与关于")
 
-        # 提取自动入库后，同步刷新素材库页
+        # 提取自动入库后，同步刷新素材库页；修改模型目录后同步至提取与素材库两页
         self.extract_tab.library_updated.connect(self.library_tab.set_db_path)
+        self.models_tab.models_dir_changed.connect(self.extract_tab.set_models_dir)
+        self.models_tab.models_dir_changed.connect(self.library_tab.set_models_dir)
 
         # 挂载线程安全日志处理器，将 core 引擎日志实时呈现在工作台底部
         self._log_handler = QtLogHandler(parent=self)

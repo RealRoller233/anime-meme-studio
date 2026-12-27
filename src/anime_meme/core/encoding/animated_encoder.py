@@ -18,7 +18,10 @@ from PIL import Image
 
 from anime_meme.core.config import AnimatedFormat, MediaExportProfile
 from anime_meme.core.exceptions import ConfigError, DependencyError, ExportError
-from anime_meme.core.ffmpeg_utils import resolve_ffmpeg_binary
+from anime_meme.core.ffmpeg_utils import (
+    resolve_ffmpeg_binary,
+    subprocess_no_window_kwargs,
+)
 from anime_meme.core.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -108,6 +111,7 @@ def _run_ffmpeg_pipe(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
     except OSError as exc:
         raise ExportError(f"调用 FFmpeg 失败: {exc}") from exc

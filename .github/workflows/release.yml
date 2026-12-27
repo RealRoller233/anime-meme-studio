@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.2.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.0"
 
 permissions:
   contents: write
@@ -48,16 +48,17 @@ jobs:
           $v = "${{ github.event.inputs.version }}"
           if (-not $v) { $v = "${{ github.ref_name }}".TrimStart("v") }
           echo "version=$v" >> $env:GITHUB_OUTPUT
-      - name: Install dependencies & PyInstaller
+      - name: Install dependencies, PyInstaller & Inno Setup
         shell: pwsh
         run: |
           python -m pip install --upgrade pip uv
           uv venv .venv --python 3.12
           uv pip install --python .venv/Scripts/python.exe -e ".[gui]" pyinstaller
-      - name: Build Windows portable ZIP
+          choco install innosetup -y --no-progress
+      - name: Build Windows portable ZIP & Setup .exe installer
         shell: pwsh
         run: |
-          $env:PATH = "$PWD\.venv\Scripts;$env:PATH"
+          $env:PATH = "$PWD\.venv\Scripts;C:\Program Files (x86)\Inno Setup 6;$env:PATH"
           .\packaging\windows\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:

@@ -4,7 +4,7 @@
 %define _binary_payload w2.zstdio
 
 Name:           anime-meme-studio
-Version:        %{?app_version}%{!?app_version:0.1.0}
+Version:        %{?app_version}%{!?app_version:0.2.0}
 Release:        1%{?dist}
 Summary:        Cross-platform AI anime meme generator studio
 License:        GPL-3.0-or-later

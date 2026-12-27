@@ -2,7 +2,7 @@
 
 跨平台 AI 动漫表情包自动生成桌面软件（支持 **Windows / Linux / macOS**，采用 **GNU GPLv3** 协议开源）。
 
-> **当前状态**：已完成 **Phase 1 ~ Phase 7 全量核心功能、性能优化与多平台打包准备（v0.1.0）**，可直接桌面图形化运行或命令行批处理。
+> **当前状态**：**v0.2.0** — 跨平台系统级桌面安装就绪（Windows 安装包/便携包、macOS `.dmg`、Arch `PKGBUILD`、Ubuntu `.deb`、Fedora `.rpm`、Linux `AppImage`），内置纯标准库流式模型下载与全平台 FFmpeg 自动检测。
 
 ## 核心特性
 - **流式视频分析与防漏抽帧**：基于 PyAV 多线程流式解码 + PySceneDetect 镜头切分，严禁整片载入内存；内置淡入淡出防误采与局部差分保护。

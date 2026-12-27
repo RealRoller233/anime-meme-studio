@@ -1,9 +1,9 @@
 # 项目开发进度与决策账本
 
 ## 当前状态
-- **当前阶段**：**Phase 7（PR #20 已合并）+ Arch Linux 源码版 `PKGBUILD` 去 AUR 依赖修复已完成**（分支 `ai/fix-arch-pkgbuild`）
+- **当前阶段**：**v0.2.0 跨平台系统级桌面安装与 Windows / macOS 真机修复已完成**（分支 `ai/v0.2-cross-platform-install-polish`，版本号已升级至 `0.2.0`）
 - **本地开发 Agent**：Google Antigravity
-- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #20 已合并）
+- **GitHub 仓库**：已关联 `origin`（`main` 分支受保护，仅允许通过 Pull Request 合并；PR #2 ~ #21 已合并，已正式发布 `v0.1.0` Release）
 
 ## 已完成里程碑
 - [x] Phase 1：技术可行性评估、技术栈选型、开源模型核实
@@ -27,7 +27,11 @@
 - [x] Phase 5A 动图主体精细化（PR #17 已合并）：动态表情包全链路禁用风景（`scenery`）主体——GUI 切换动图模式时自动隐藏风景复选框且「全部」仅联动人物+动物，`ExtractTaskSpec`、`run_gif_pipeline()` 与 CLI `extract-gif` 显式拒绝 `scenery` 并将 `all` 自动收窄为 `(human, animal)`（静态表情包保持四项多选不变），全量 138 项测试 0 警告通过
 - [x] Phase 5B 可视化素材库与角色交互工作台 + 自定义 FFmpeg 路径设置（PR #18 已合并）：新增纯 Python 跨平台用户偏好持久化 `src/anime_meme/core/user_settings.py` 与统一 FFmpeg 解析/校验 `src/anime_meme/core/ffmpeg_utils.py`（全面接入环境自检、动图编码与内嵌字幕抽取，Linux 零配置自动使用系统 `ffmpeg`，Windows / macOS 可在「环境与模型管理」页选择并持久化自定义路径）；新增纯 Python 素材库状态与重裁封装 `src/anime_meme/ui/library_state.py` 及 PySide6「素材库与角色工作台」`src/anime_meme/ui/library_tab.py`（替换占位页，实现缩略图网格、静态高清与 `QMovie` 动态 GIF 实时循环播放、安全释放句柄防 Windows 文件锁、多维筛选栏、单图/动图秒级重裁预览、CCIP 全库自动聚类与参考图定向认人、角色改名/多选合并聚类（支持单击勾选 + Shift 区间连选 + 合并模式实时预览聚类首个 GIF + 原子批量合并）/删除/清空分组/移出误分素材及持久选中态修复、批量导出/软删除/恢复，并与提取工作台自动入库联动刷新），全量 144 项测试 0 警告通过
 - [x] Phase 6 底层性能优化专项 + 真实百分比进度条与 ETA 剩余时间（PR #19 已合并）：新增纯 Python 统一进度引擎 `src/anime_meme/core/progress.py`（多阶段加权 `0%~100%` 单调进度 + EWMA 平滑 ETA 剩余时间估算 + 回调节流），全面接入静图/动图流水线、CCIP 角色聚类/参考图认人与桌面 GUI 真实百分比进度条；升级 ONNX Runtime 图算子融合优化（`ORT_ENABLE_ALL`）与动态 Batch 自动探测，为 YOLO / WD-Tagger（含万级标签向量化后处理）/ CCIP / 主体分析器补齐 `batch_size=8` 微批推理与固定 Batch=1 平滑降级；新增单容器连续抽段 `iter_video_clip_segments()`（减少重复 `av.open()` 并复用重叠滑窗已解码帧）与动图有界并发 FFmpeg 编码池（`ThreadPoolExecutor` + 严格在飞片段上限防 OOM + 时间线保序输出）；素材库网格升级后台异步 `ThumbnailLoaderWorker` + LRU 缓存池（切筛选自动取消旧批次零卡顿）；新增一键性能基准测试脚本 `scripts/benchmark_pipeline.py`；同步补齐跨线程协作式 `TaskControl`（暂停/继续/停止按钮、暂停耗时自动从 ETA 扣除、暂停中停止无死锁与关窗自动安全停机）、无字幕置灰默认显示不限制以及 GIF 模式高宽比与留白设置，全量 149 项测试 0 警告通过
-- [x] Phase 7 Release 发布准备、帮助/关于/更新检查与多平台打包分发（分支 `ai/phase7-release-and-packaging`）：确认全量依赖（MIT / BSD / Apache-2.0 / LGPL-3.0）与 GNU GPLv3 完全兼容并落盘标准 `LICENSE`（`GPL-3.0-or-later`）与 `pyproject.toml` 发布元数据；新增零额外依赖 GitHub Releases 更新检查 `src/anime_meme/core/updater.py` 与 `UserSettings.auto_check_updates` 持久化开关；新增主窗口第 4 标签页「帮助与关于」`src/anime_meme/ui/help_tab.py`（内置中文使用指南、GPLv3 与第三方模型协议清单、手动与可选启动自动更新检查）；新增跨平台打包体系（`packaging/pyinstaller/anime-meme-studio.spec`、Arch Linux `packaging/arch/PKGBUILD`、Ubuntu `.deb` / Fedora `.rpm` / 通用 Linux AppImage 构建脚本、Windows 便携 ZIP + Inno Setup 脚本、macOS `.dmg` 构建脚本、`.github/workflows/release.yml` 三端自动构建草稿 Release 流水线与 `docs/packaging_and_release.md`），全量 153 项测试 0 警告通过
+- [x] Phase 7 Release 发布准备、帮助/关于/更新检查与多平台打包分发（PR #20 / #21 已合并，`v0.1.0` 已正式发布）：落盘 GNU GPLv3 (`GPL-3.0-or-later`) 协议、`src/anime_meme/core/updater.py`、`src/anime_meme/ui/help_tab.py` 与全平台打包体系（Arch 官方仓库纯依赖 `PKGBUILD` + 零缺包 `PKGBUILD-bin`、Ubuntu `.deb` / Fedora `.rpm` / AppImage / Windows / macOS 与 `.github/workflows/release.yml`）
+- [x] v0.2.0 Windows / macOS 系统级桌面安装深度修复（分支 `ai/v0.2-cross-platform-install-polish`）：
+  - **纯标准库直连模型下载**：彻底移除 `huggingface-hub` 运行时依赖与一切 `uv`/`.venv` 开发期报错提示，改用 Python 标准库流式 HTTPS + `certifi` 根证书 + `.part` 原子落盘 + 真实下载进度百分比与官方/国内镜像（`hf-mirror.com`）一键切换；
+  - **跨平台 FFmpeg 自动探测与 `ffmpeg.exe` 识别修复**：支持直接选 `ffmpeg.exe` 或官网解压外层目录自动钻取 `bin/ffmpeg.exe`、自动清洗双引号、修复中文 Windows GBK 解码与 15s 超时防 Defender 冷扫描误报、Windows 子进程统一 `CREATE_NO_WINDOW` 防闪黑框；Windows 自动读取注册表 `Path` 并探测 `winget`/`scoop`/`choco`/`C:\ffmpeg`，macOS 自动探测 Homebrew（`/opt/homebrew/bin` & `/usr/local/bin`）；
+  - **系统级用户数据目录与安装器升级**：新增 `src/anime_meme/core/app_paths.py`，系统安装态自动使用 `%LOCALAPPDATA%` / `~/Library/Application Support` / `~/.local/share` 存放模型与数据库（绝不写只读安装目录），三标签页实时联动同步 `models_dir`；Windows CI 新增 Inno Setup 自动产出图形化安装向导 `.exe`（与便携 `.zip` 并行发布），版本号推进至 `0.2.0`，全量 156 项测试 0 警告通过
 
 ## 关键技术决策记录
 - **核心配置序列化方案**：选用 Python 标准库 `dataclasses` + `Enum` + `PyYAML>=6.0`（MIT），轻量跨平台、无编译扩展负担、校验逻辑透明清晰。

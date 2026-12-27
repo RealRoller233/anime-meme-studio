@@ -11,8 +11,7 @@ def main() -> int:
         from PySide6.QtWidgets import QApplication
     except ImportError:
         print(
-            "[提示] 当前虚拟环境尚未安装 PySide6 桌面界面依赖。\n"
-            '请先运行：uv pip install --python .venv/bin/python -e ".[dev,gui]"',
+            "[提示] 当前 Python 环境尚未安装 PySide6 桌面界面依赖（pip install PySide6）。",
             file=sys.stderr,
         )
         return 1

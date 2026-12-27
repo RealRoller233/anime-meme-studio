@@ -37,6 +37,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from anime_meme.core.app_paths import (
+    get_default_library_db_path,
+    resolve_effective_models_dir,
+)
 from anime_meme.core.config import (
     AnimatedFormat,
     DevicePreference,
@@ -46,6 +50,7 @@ from anime_meme.core.config import (
 from anime_meme.core.cropping import CropTargetStrategy
 from anime_meme.core.progress import ProgressEvent
 from anime_meme.core.scoring import EmotionCategory
+from anime_meme.core.user_settings import load_user_settings
 from anime_meme.services import CharacterClusteringReport, ReferenceMatchReport
 from anime_meme.storage import AssetKind, AssetRecord, CharacterRecord, LibraryStore
 from anime_meme.ui.library_state import (
@@ -75,12 +80,22 @@ class LibraryWorkbenchTab(QWidget):
     def __init__(
         self,
         *,
-        default_db_path: str = "library.db",
-        models_dir: str = "models",
+        default_db_path: str | None = None,
+        models_dir: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._models_dir = models_dir
+        settings = load_user_settings()
+        resolved_db = (
+            default_db_path
+            if (default_db_path is not None and default_db_path.strip())
+            else (settings.last_db_path or str(get_default_library_db_path()))
+        )
+        self._models_dir = str(
+            resolve_effective_models_dir(
+                models_dir if (models_dir is not None and models_dir.strip()) else settings.models_dir
+            )
+        )
         self._active_worker: FunctionWorker | None = None
         self._thumb_worker: ThumbnailLoaderWorker | None = None
         self._thumb_generation: int = 0
@@ -97,10 +112,14 @@ class LibraryWorkbenchTab(QWidget):
         self._merge_anchor_row: int | None = None
         self._syncing_filters = False
 
-        self._build_ui(default_db_path)
+        self._build_ui(resolved_db)
         self._update_reprocess_controls_for_asset(None)
-        if Path(default_db_path).is_file():
+        if Path(resolved_db).is_file():
             self.refresh_library()
+
+    def set_models_dir(self, models_dir: str) -> None:
+        """同步来自「环境与模型管理」页的本地模型目录设置。"""
+        self._models_dir = str(resolve_effective_models_dir(models_dir))
 
     # ------------------------------------------------------------------
     # UI 搭建
